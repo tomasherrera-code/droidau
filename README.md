@@ -142,12 +142,12 @@ droidau stop
 
 ---
 
-## 🛠️ Qué se corrigió en `v0.2.0`
+## 🛠️ Qué se corrigió en `v0.2.0` / `v0.2.1`
 
-1. **Agente integrado Camera2 + Micrófono sin APK (`scrcpy-server`):** en `v0.1.0` `adb forward` redirigía a `tcp:4747`/`4748` esperando una app externa en el móvil; sin emisor activo, el socket cerraba con `0 bytes` (`EOF`) causando `Output file does not contain any stream (exit status: 234)` en video y `Output file is empty` en audio. Ahora `droidau` despliega automáticamente `scrcpy-server` (`raw_stream=true`) vía ADB y sincroniza la apertura del socket abstracto en `/proc/net/unix` antes de lanzar `ffmpeg`.
-2. **Sondeo H.264 de baja latencia y timestamps en FFmpeg 8:** se configuró `video_codec_options=i-frame-interval=1` en el codificador hardware de Android junto con `-probesize 1048576 -analyzeduration 3000000 -use_wallclock_as_timestamps 1` y `-vf format=yuv420p`, evitando que `-fflags nobuffer` dejara el stream sin dimensiones (`unspecified size`) o sin `PTS` monotónicos hacia `v4l2loopback`.
-3. **Audio nativo Android `48000 Hz` estéreo:** alineado el pipeline PCM `s16le` con la salida cruda real de `AudioRecord` (`48 kHz`, `2` canales) hacia el sink virtual `droidau_audio` en PipeWire.
-4. **ADB Wi-Fi automático y persistencia de `/dev/video10`:** auto-detección de la IP `wlan0` del teléfono, activación automática de `adb tcpip 5555` + `adb connect`, e instalación de `/usr/lib/modules-load.d/droidau.conf` y `/usr/lib/modprobe.d/droidau.conf` en el paquete de Arch Linux.
+1. **Agente integrado Camera2 + Micrófono sin APK (`scrcpy-server`):** en `v0.1.0` `adb forward` redirigía a `tcp:4747`/`4748` esperando una app externa en el móvil; sin emisor activo, el socket cerraba con `0 bytes` (`EOF`) causando `Output file does not contain any stream (exit status: 234)` en video y `Output file is empty` en audio. Ahora `droidau` despliega automáticamente `scrcpy-server` (`raw_stream=true`) vía ADB y sincroniza la apertura del socket abstracto en `/proc/net/unix` (con margen de hasta `15s` para el arranque dual de ART en SoCs intermedios) antes de lanzar `ffmpeg`.
+2. **Eliminación de cortes por `Connection timed out` (5s) y bucle de reconexión resiliente (`v0.2.1`):** se eliminó `?timeout=5000000` de las URLs TCP de `ffmpeg` para evitar cortes espurios durante micro-pausas del sensor de cámara, y se corrigió la máquina de estados del supervisor para limpiar agentes a medio iniciar y seguir reintentando si un ciclo de reconexión falla temporalmente.
+3. **Sondeo H.264 de baja latencia y timestamps en FFmpeg 8:** se configuró `video_codec_options=i-frame-interval=1` en el codificador hardware de Android junto con `-probesize 1048576 -analyzeduration 3000000 -use_wallclock_as_timestamps 1` y `-vf format=yuv420p`, evitando que `-fflags nobuffer` dejara el stream sin dimensiones (`unspecified size`) o sin `PTS` monotónicos hacia `v4l2loopback`.
+4. **Audio nativo Android `48000 Hz` estéreo y ADB Wi-Fi automático:** alineado el pipeline PCM `s16le` con `AudioRecord` (`48 kHz`, `2` canales) hacia el sink virtual `droidau_audio`, auto-detección de IP `wlan0`, activación automática de `adb tcpip 5555` + `adb connect`, e instalación de `/usr/lib/modules-load.d/droidau.conf` y `/usr/lib/modprobe.d/droidau.conf` en el paquete de Arch Linux.
 
 ---
 

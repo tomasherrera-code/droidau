@@ -849,11 +849,7 @@ pub fn build_video_ffmpeg_args(cfg: &StreamConfig) -> Vec<String> {
         args.push(fmt);
     }
 
-    let url = format!(
-        "tcp://{}:{}?timeout=5000000",
-        cfg.ffmpeg_connect_host(),
-        cfg.video_port
-    );
+    let url = format!("tcp://{}:{}", cfg.ffmpeg_connect_host(), cfg.video_port);
     args.extend([
         "-i".to_string(),
         url,
@@ -911,11 +907,7 @@ pub fn build_audio_ffmpeg_args(cfg: &StreamConfig) -> Vec<String> {
         }
     }
 
-    let url = format!(
-        "tcp://{}:{}?timeout=5000000",
-        cfg.ffmpeg_connect_host(),
-        cfg.audio_port
-    );
+    let url = format!("tcp://{}:{}", cfg.ffmpeg_connect_host(), cfg.audio_port);
     let pulse_target = if cfg.virtual_audio {
         cfg.audio_sink_name.clone()
     } else {
@@ -1019,8 +1011,18 @@ mod tests {
 
     fn write_executable(dir: &Path, name: &str, body: &str) -> Result<PathBuf> {
         let script = dir.join(name);
-        fs::write(&script, body)?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        let staging = dir.join(format!(".{name}.tmp"));
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&staging)?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+        }
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o755))?;
+        fs::rename(&staging, &script)?;
         Ok(script)
     }
 
@@ -1103,6 +1105,10 @@ mod tests {
         );
         assert!(v_args.windows(2).any(|w| w == ["-f", "h264"]));
         assert!(v_args.windows(2).any(|w| w == ["-f", "v4l2"]));
+        assert!(
+            !v_args.iter().any(|a| a.contains("?timeout=5000000")),
+            "video TCP URL must not carry aggressive 5s rw_timeout"
+        );
         assert_eq!(v_args.last().map(String::as_str), Some("/dev/video10"));
 
         let a_args = build_audio_ffmpeg_args(&cfg);
@@ -1111,6 +1117,10 @@ mod tests {
         assert!(a_args.windows(2).any(|w| w == ["-ar", "48000"]));
         assert!(a_args.windows(2).any(|w| w == ["-ac", "2"]));
         assert!(a_args.windows(2).any(|w| w == ["-f", "pulse"]));
+        assert!(
+            !a_args.iter().any(|a| a.contains("?timeout=5000000")),
+            "audio TCP URL must not carry aggressive 5s rw_timeout"
+        );
         assert_eq!(a_args.last().map(String::as_str), Some("droidau_audio"));
 
         let tmp = std::env::temp_dir().join(format!("droidau-ffmpeg-test-{}", std::process::id()));
@@ -1122,7 +1132,15 @@ mod tests {
             "#!/bin/sh\necho \"ffmpeg-stderr-marker $*\" >&2\nexit 0\n",
         )?;
 
-        let mut child = spawn_logged_ffmpeg(&mock_ffmpeg, &v_args, &log_file)?;
+        let mut child = loop {
+            match spawn_logged_ffmpeg(&mock_ffmpeg, &v_args, &log_file) {
+                Ok(c) => break c,
+                Err(e) if format!("{e:#}").contains("Text file busy") => {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let status = child.wait()?;
         assert!(status.success());
 
