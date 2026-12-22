@@ -14,11 +14,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{
     ToolPaths, allow_regular_file_video_dev, append_log_line, build_audio_ffmpeg_args,
-    build_video_ffmpeg_args, cleanup_adb_forwards, probe_adb_state, probe_v4l2_device,
-    read_log_tail, setup_adb_forwards, setup_virtual_audio, spawn_logged_ffmpeg,
-    teardown_virtual_audio, validate_v4l2_ready,
+    build_video_ffmpeg_args, cleanup_adb_forwards_for_serial, detect_scrcpy_server_version,
+    ensure_wifi_adb_serial, generate_scid_pair, poke_local_tcp_port, probe_adb_state,
+    probe_v4l2_device, push_scrcpy_server, read_log_tail, setup_adb_abstract_forwards,
+    setup_adb_forwards, setup_virtual_audio, spawn_android_camera_server, spawn_android_mic_server,
+    spawn_logged_ffmpeg, teardown_virtual_audio, validate_v4l2_ready,
+    wait_for_android_abstract_socket,
 };
-use crate::config::{RuntimePaths, StreamConfig, TransportMode};
+use crate::config::{CameraFacing, RuntimePaths, StreamConfig, TransportMode};
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -50,6 +53,10 @@ pub struct DaemonState {
     pub video_port: u16,
     pub audio_port: Option<u16>,
     pub video_dev: PathBuf,
+    #[serde(default)]
+    pub camera_facing: CameraFacing,
+    #[serde(default)]
+    pub camera_size: String,
     pub video_ffmpeg_pid: Option<u32>,
     pub audio_ffmpeg_pid: Option<u32>,
     pub adb_serial: Option<String>,
@@ -143,6 +150,8 @@ pub fn inspect_daemon_status(paths: &RuntimePaths) -> DaemonStatus {
             video_port: 4747,
             audio_port: Some(4748),
             video_dev: PathBuf::from("/dev/video10"),
+            camera_facing: CameraFacing::Back,
+            camera_size: "1280x720".to_string(),
             video_ffmpeg_pid: None,
             audio_ffmpeg_pid: None,
             adb_serial: None,
@@ -185,6 +194,7 @@ pub fn preflight_validate(
     cfg: &StreamConfig,
     tools: &ToolPaths,
     allow_file_video_dev: bool,
+    log_file: Option<&Path>,
 ) -> Result<Option<String>> {
     cfg.validate_format_with_file_override(allow_file_video_dev)?;
     let _ffmpeg = tools.require_ffmpeg()?;
@@ -194,12 +204,21 @@ pub fn preflight_validate(
         let _pactl = tools.require_pactl()?;
     }
 
-    let serial = if cfg.mode == TransportMode::Usb {
-        let _adb = tools.require_adb()?;
-        let adb_state = probe_adb_state(tools);
-        Some(adb_state.primary_serial()?.to_string())
-    } else {
-        None
+    if !cfg.external_tcp {
+        let _server = tools.require_scrcpy_server()?;
+    }
+
+    let serial = match (cfg.mode, cfg.external_tcp) {
+        (TransportMode::Usb, _) => {
+            let _adb = tools.require_adb()?;
+            let adb_state = probe_adb_state(tools);
+            Some(adb_state.usb_serial()?.to_string())
+        }
+        (TransportMode::Wifi, false) => {
+            let adb_bin = tools.require_adb()?;
+            Some(ensure_wifi_adb_serial(adb_bin, &cfg.host, log_file)?)
+        }
+        (TransportMode::Wifi, true) => None,
     };
 
     Ok(serial)
@@ -218,6 +237,12 @@ fn worker_cli_args(subcmd: &str, cfg: &StreamConfig) -> Vec<String> {
         cfg.audio_port.to_string(),
         "--video-dev".to_string(),
         cfg.video_dev.to_string_lossy().into_owned(),
+        "--camera-facing".to_string(),
+        cfg.camera_facing.to_string(),
+        "--camera-size".to_string(),
+        cfg.camera_size.clone(),
+        "--camera-fps".to_string(),
+        cfg.camera_fps.to_string(),
         "--video-format".to_string(),
         cfg.video_format.clone(),
         "--audio-format".to_string(),
@@ -228,6 +253,9 @@ fn worker_cli_args(subcmd: &str, cfg: &StreamConfig) -> Vec<String> {
     }
     if !cfg.virtual_audio {
         args.push("--no-virtual-audio".to_string());
+    }
+    if cfg.external_tcp {
+        args.push("--external-tcp".to_string());
     }
     args
 }
@@ -249,8 +277,13 @@ pub fn spawn_daemon_background(
         DaemonStatus::Stopped => {}
     }
 
-    preflight_validate(cfg, tools, allow_regular_file_video_dev())?;
     paths.ensure_dir()?;
+    preflight_validate(
+        cfg,
+        tools,
+        allow_regular_file_video_dev(),
+        Some(&paths.log_file),
+    )?;
 
     let exe = env::current_exe().context("No se pudo resolver la ruta del ejecutable actual")?;
     let launch_args = worker_cli_args("daemon-launch", cfg);
@@ -267,14 +300,15 @@ pub fn spawn_daemon_background(
         bail!("El lanzador del daemon falló con estado {status}");
     }
 
-    for _ in 0..50 {
+    // Allow up to 8s for scrcpy-server push + ART startup + socket readiness on Android
+    for _ in 0..160 {
         if let DaemonStatus::Running { pid, .. } = inspect_daemon_status(paths) {
             return Ok(pid);
         }
-        thread::sleep(Duration::from_millis(40));
+        thread::sleep(Duration::from_millis(50));
     }
 
-    let tail = read_log_tail(&paths.log_file, 8).join("\n  ");
+    let tail = read_log_tail(&paths.log_file, 10).join("\n  ");
     bail!(
         "El daemon no llegó a estado activo. Últimas líneas del log ({}):\n  {}",
         paths.log_file.display(),
@@ -329,7 +363,11 @@ fn terminate_child(child: &mut Child, log_file: &Path, label: &str) {
     let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
     for _ in 0..30 {
         if let Ok(Some(_)) = child.try_wait() {
-            append_log_line(log_file, "INFO", &format!("Subproceso {label} (PID {pid}) terminado"));
+            append_log_line(
+                log_file,
+                "INFO",
+                &format!("Subproceso {label} (PID {pid}) terminado"),
+            );
             return;
         }
         thread::sleep(Duration::from_millis(50));
@@ -348,10 +386,30 @@ struct SupervisorGuard {
     tools: ToolPaths,
     cfg: StreamConfig,
     owner_pid: u32,
+    adb_serial: Option<String>,
     adb_forwarded: bool,
     loaded_pactl_modules: Vec<u32>,
+    video_server_child: Option<Child>,
+    audio_server_child: Option<Child>,
     video_child: Option<Child>,
     audio_child: Option<Child>,
+}
+
+impl SupervisorGuard {
+    fn teardown_android_agents(&mut self) {
+        if self.adb_forwarded {
+            poke_local_tcp_port(self.cfg.video_port);
+            if self.cfg.audio_enabled {
+                poke_local_tcp_port(self.cfg.audio_port);
+            }
+        }
+        if let Some(mut vsrv) = self.video_server_child.take() {
+            terminate_child(&mut vsrv, &self.paths.log_file, "android-camera-agent");
+        }
+        if let Some(mut asrv) = self.audio_server_child.take() {
+            terminate_child(&mut asrv, &self.paths.log_file, "android-mic-agent");
+        }
+    }
 }
 
 impl Drop for SupervisorGuard {
@@ -362,11 +420,18 @@ impl Drop for SupervisorGuard {
         if let Some(mut achild) = self.audio_child.take() {
             terminate_child(&mut achild, &self.paths.log_file, "ffmpeg-audio");
         }
+        self.teardown_android_agents();
+
         if self.adb_forwarded
             && let Some(adb_bin) = self.tools.adb.as_deref()
         {
             let audio_port = self.cfg.audio_enabled.then_some(self.cfg.audio_port);
-            cleanup_adb_forwards(adb_bin, self.cfg.video_port, audio_port);
+            cleanup_adb_forwards_for_serial(
+                adb_bin,
+                self.adb_serial.as_deref(),
+                self.cfg.video_port,
+                audio_port,
+            );
             append_log_line(&self.paths.log_file, "INFO", "Reglas adb forward eliminadas");
         }
         if !self.loaded_pactl_modules.is_empty()
@@ -388,9 +453,86 @@ impl Drop for SupervisorGuard {
         append_log_line(
             &self.paths.log_file,
             "INFO",
-            &format!("Supervisor droidau (PID {}) finalizado limpiamente", self.owner_pid),
+            &format!(
+                "Supervisor droidau (PID {}) finalizado limpiamente",
+                self.owner_pid
+            ),
         );
     }
+}
+
+fn launch_pipeline_iteration(
+    guard: &mut SupervisorGuard,
+    server_version: Option<&str>,
+    v_args: &[String],
+    a_args: &[String],
+) -> Result<()> {
+    let ffmpeg_bin = guard.tools.require_ffmpeg()?.to_path_buf();
+
+    if !guard.cfg.external_tcp {
+        let adb_bin = guard.tools.require_adb()?.to_path_buf();
+        let serial = guard
+            .adb_serial
+            .clone()
+            .context("No hay número de serie ADB disponible")?;
+        let ver = server_version.unwrap_or("5.1");
+        let (v_scid, a_scid) = generate_scid_pair();
+        let audio_pair = guard
+            .cfg
+            .audio_enabled
+            .then_some((guard.cfg.audio_port, a_scid.as_str()));
+
+        setup_adb_abstract_forwards(&adb_bin, &serial, guard.cfg.video_port, &v_scid, audio_pair)?;
+        guard.adb_forwarded = true;
+
+        guard.video_server_child = Some(spawn_android_camera_server(
+            &adb_bin,
+            &serial,
+            ver,
+            &v_scid,
+            &guard.cfg,
+            &guard.paths.log_file,
+        )?);
+        if guard.cfg.audio_enabled {
+            guard.audio_server_child = Some(spawn_android_mic_server(
+                &adb_bin,
+                &serial,
+                ver,
+                &a_scid,
+                &guard.paths.log_file,
+            )?);
+        }
+
+        wait_for_android_abstract_socket(
+            &adb_bin,
+            &serial,
+            &v_scid,
+            Duration::from_millis(5000),
+        )?;
+        if guard.cfg.audio_enabled {
+            wait_for_android_abstract_socket(
+                &adb_bin,
+                &serial,
+                &a_scid,
+                Duration::from_millis(5000),
+            )?;
+        }
+    } else if guard.cfg.mode == TransportMode::Usb && !guard.adb_forwarded {
+        let adb_bin = guard.tools.require_adb()?;
+        let serial = guard
+            .adb_serial
+            .as_deref()
+            .context("No se obtuvo número de serie ADB")?;
+        let audio_port = guard.cfg.audio_enabled.then_some(guard.cfg.audio_port);
+        setup_adb_forwards(adb_bin, serial, guard.cfg.video_port, audio_port)?;
+        guard.adb_forwarded = true;
+    }
+
+    guard.video_child = Some(spawn_logged_ffmpeg(&ffmpeg_bin, v_args, &guard.paths.log_file)?);
+    if guard.cfg.audio_enabled {
+        guard.audio_child = Some(spawn_logged_ffmpeg(&ffmpeg_bin, a_args, &guard.paths.log_file)?);
+    }
+    Ok(())
 }
 
 pub fn run_supervisor_foreground(
@@ -419,8 +561,7 @@ fn run_supervisor_with_flag(
     }
 
     paths.ensure_dir()?;
-    let adb_serial = preflight_validate(cfg, tools, allow_file_video_dev)?;
-    let ffmpeg_bin = tools.require_ffmpeg()?.to_path_buf();
+    let adb_serial = preflight_validate(cfg, tools, allow_file_video_dev, Some(&paths.log_file))?;
     let owner_pid = std::process::id();
 
     let mut guard = SupervisorGuard {
@@ -428,29 +569,37 @@ fn run_supervisor_with_flag(
         tools: tools.clone(),
         cfg: cfg.clone(),
         owner_pid,
+        adb_serial: adb_serial.clone(),
         adb_forwarded: false,
         loaded_pactl_modules: Vec::new(),
+        video_server_child: None,
+        audio_server_child: None,
         video_child: None,
         audio_child: None,
     };
 
-    if cfg.mode == TransportMode::Usb {
+    let server_version = if !cfg.external_tcp {
         let adb_bin = tools.require_adb()?;
+        let server_jar = tools.require_scrcpy_server()?;
         let serial = adb_serial
             .as_deref()
-            .context("No se obtuvo número de serie ADB")?;
-        let audio_port = cfg.audio_enabled.then_some(cfg.audio_port);
-        setup_adb_forwards(adb_bin, serial, cfg.video_port, audio_port)?;
-        guard.adb_forwarded = true;
+            .context("No se obtuvo dispositivo ADB activo")?;
+        push_scrcpy_server(adb_bin, serial, server_jar)?;
+        let ver = detect_scrcpy_server_version(tools, adb_bin, serial);
         append_log_line(
             &paths.log_file,
             "INFO",
             &format!(
-                "ADB forward activo para {serial}: video tcp:{}, audio {:?}",
-                cfg.video_port, audio_port
+                "Agente scrcpy-server v{ver} desplegado en {serial} (cámara {}, {}@{}fps)",
+                cfg.camera_facing.label(),
+                cfg.camera_size,
+                cfg.camera_fps
             ),
         );
-    }
+        Some(ver)
+    } else {
+        None
+    };
 
     let mut active_sink = None;
     if cfg.audio_enabled {
@@ -467,10 +616,7 @@ fn run_supervisor_with_flag(
     let v_args = build_video_ffmpeg_args(cfg);
     let a_args = build_audio_ffmpeg_args(cfg);
 
-    guard.video_child = Some(spawn_logged_ffmpeg(&ffmpeg_bin, &v_args, &paths.log_file)?);
-    if cfg.audio_enabled {
-        guard.audio_child = Some(spawn_logged_ffmpeg(&ffmpeg_bin, &a_args, &paths.log_file)?);
-    }
+    launch_pipeline_iteration(&mut guard, server_version.as_deref(), &v_args, &a_args)?;
 
     let started_at_epoch = current_epoch_secs();
     fs::write(&paths.pid_file, format!("{owner_pid}\n"))
@@ -484,6 +630,8 @@ fn run_supervisor_with_flag(
         video_port: cfg.video_port,
         audio_port: cfg.audio_enabled.then_some(cfg.audio_port),
         video_dev: cfg.video_dev.clone(),
+        camera_facing: cfg.camera_facing,
+        camera_size: cfg.camera_size.clone(),
         video_ffmpeg_pid: guard.video_child.as_ref().map(Child::id),
         audio_ffmpeg_pid: guard.audio_child.as_ref().map(Child::id),
         adb_serial,
@@ -495,10 +643,9 @@ fn run_supervisor_with_flag(
         &paths.log_file,
         "INFO",
         &format!(
-            "Supervisor droidau activo (PID {owner_pid}) — modo {} hacia {}:{} -> {}",
+            "Supervisor droidau activo (PID {owner_pid}) — modo {} ({}) -> {}",
             cfg.mode.label(),
-            state.target_host,
-            cfg.video_port,
+            state.adb_serial.as_deref().unwrap_or(&state.target_host),
             cfg.video_dev.display()
         ),
     );
@@ -506,7 +653,7 @@ fn run_supervisor_with_flag(
     let no_autoretry = env::var("DROIDAU_NO_AUTORETRY").is_ok_and(|v| v == "1");
 
     while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
-        let mut state_dirty = false;
+        let mut pipeline_dropped = false;
 
         if let Some(vchild) = guard.video_child.as_mut()
             && let Ok(Some(exit_status)) = vchild.try_wait()
@@ -514,11 +661,11 @@ fn run_supervisor_with_flag(
             append_log_line(
                 &paths.log_file,
                 "WARN",
-                &format!("ffmpeg video finalizó ({exit_status}); esperando reconexión"),
+                &format!("ffmpeg video finalizó ({exit_status}); preparando reconexión"),
             );
             guard.video_child = None;
             state.video_ffmpeg_pid = None;
-            state_dirty = true;
+            pipeline_dropped = true;
         }
 
         if let Some(achild) = guard.audio_child.as_mut()
@@ -527,20 +674,38 @@ fn run_supervisor_with_flag(
             append_log_line(
                 &paths.log_file,
                 "WARN",
-                &format!("ffmpeg audio finalizó ({exit_status}); esperando reconexión"),
+                &format!("ffmpeg audio finalizó ({exit_status}); preparando reconexión"),
             );
             guard.audio_child = None;
             state.audio_ffmpeg_pid = None;
-            state_dirty = true;
+            pipeline_dropped = true;
         }
 
-        if state_dirty {
+        if pipeline_dropped {
             let _ = write_state_file(&paths.state_file, &state);
-            if no_autoretry && guard.video_child.is_none() && guard.audio_child.is_none() {
+            if no_autoretry {
                 break;
             }
-            // Signal-responsive 1.2s backoff before reconnecting ffmpeg
-            for _ in 0..12 {
+            if let Some(mut vchild) = guard.video_child.take() {
+                terminate_child(&mut vchild, &paths.log_file, "ffmpeg-video");
+            }
+            if let Some(mut achild) = guard.audio_child.take() {
+                terminate_child(&mut achild, &paths.log_file, "ffmpeg-audio");
+            }
+            if !cfg.external_tcp {
+                guard.teardown_android_agents();
+                if let Some(adb_bin) = guard.tools.adb.as_deref() {
+                    cleanup_adb_forwards_for_serial(
+                        adb_bin,
+                        guard.adb_serial.as_deref(),
+                        cfg.video_port,
+                        cfg.audio_enabled.then_some(cfg.audio_port),
+                    );
+                }
+                guard.adb_forwarded = false;
+            }
+
+            for _ in 0..15 {
                 if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
                     break;
                 }
@@ -549,19 +714,18 @@ fn run_supervisor_with_flag(
             if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
                 break;
             }
-            if guard.video_child.is_none()
-                && let Ok(new_v) = spawn_logged_ffmpeg(&ffmpeg_bin, &v_args, &paths.log_file)
+
+            if let Err(err) =
+                launch_pipeline_iteration(&mut guard, server_version.as_deref(), &v_args, &a_args)
             {
-                state.video_ffmpeg_pid = Some(new_v.id());
-                guard.video_child = Some(new_v);
-                let _ = write_state_file(&paths.state_file, &state);
-            }
-            if cfg.audio_enabled
-                && guard.audio_child.is_none()
-                && let Ok(new_a) = spawn_logged_ffmpeg(&ffmpeg_bin, &a_args, &paths.log_file)
-            {
-                state.audio_ffmpeg_pid = Some(new_a.id());
-                guard.audio_child = Some(new_a);
+                append_log_line(
+                    &paths.log_file,
+                    "WARN",
+                    &format!("Reintento de reconexión falló: {err}"),
+                );
+            } else {
+                state.video_ffmpeg_pid = guard.video_child.as_ref().map(Child::id);
+                state.audio_ffmpeg_pid = guard.audio_child.as_ref().map(Child::id);
                 let _ = write_state_file(&paths.state_file, &state);
             }
         }
@@ -594,10 +758,13 @@ fn fallback_cleanup_from_saved_state(paths: &RuntimePaths, tools: &ToolPaths) {
         if let Some(apid) = st.audio_ffmpeg_pid {
             kill_pid_cleanly(apid);
         }
-        if st.mode == TransportMode::Usb
-            && let Some(adb_bin) = tools.adb.as_deref()
-        {
-            cleanup_adb_forwards(adb_bin, st.video_port, st.audio_port);
+        if let Some(adb_bin) = tools.adb.as_deref() {
+            cleanup_adb_forwards_for_serial(
+                adb_bin,
+                st.adb_serial.as_deref(),
+                st.video_port,
+                st.audio_port,
+            );
         }
         if !st.loaded_pactl_modules.is_empty()
             && let Some(pactl_bin) = tools.pactl.as_deref()
@@ -611,7 +778,9 @@ fn fallback_cleanup_from_saved_state(paths: &RuntimePaths, tools: &ToolPaths) {
 
 pub fn stop_daemon(paths: &RuntimePaths, tools: &ToolPaths) -> Result<String> {
     match inspect_daemon_status(paths) {
-        DaemonStatus::Stopped => Ok("droidau ya está detenido (no hay archivo PID activo).".to_string()),
+        DaemonStatus::Stopped => {
+            Ok("droidau ya está detenido (no hay archivo PID activo).".to_string())
+        }
         DaemonStatus::OrphanPid {
             stale_pid,
             orphan_children,
@@ -639,7 +808,6 @@ pub fn stop_daemon(paths: &RuntimePaths, tools: &ToolPaths) -> Result<String> {
                 }
                 thread::sleep(Duration::from_millis(50));
             }
-            // Force cleanup if supervisor hung
             let _ = kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
             fallback_cleanup_from_saved_state(paths, tools);
             Ok(format!(
@@ -666,14 +834,26 @@ pub fn format_cli_status_report(paths: &RuntimePaths, tools: &ToolPaths) -> Stri
             lines.push("Estado daemon : Corriendo".to_string());
             lines.push(format!("PID           : {pid} (/proc/{pid} verificado activo)"));
             lines.push(format!("Tiempo activo : {}", format_uptime(uptime_secs)));
-            lines.push(format!("Modo          : {}", state.mode.label()));
             lines.push(format!(
-                "Endpoint TCP  : {}:{} (video){}",
-                state.target_host,
+                "Modo          : {} (ADB: {})",
+                state.mode.label(),
+                state.adb_serial.as_deref().unwrap_or(&state.target_host)
+            ));
+            lines.push(format!(
+                "Cámara móvil  : {} ({})",
+                state.camera_facing.label(),
+                if state.camera_size.is_empty() {
+                    "1280x720"
+                } else {
+                    &state.camera_size
+                }
+            ));
+            lines.push(format!(
+                "Túneles TCP   : 127.0.0.1:{} (video){}",
                 state.video_port,
                 state
                     .audio_port
-                    .map(|p| format!(", {}:{} (audio)", state.target_host, p))
+                    .map(|p| format!(", 127.0.0.1:{p} (audio)"))
                     .unwrap_or_else(|| ", audio desactivado".to_string())
             ));
             lines.push(format!(
@@ -729,6 +909,14 @@ pub fn format_cli_status_report(paths: &RuntimePaths, tools: &ToolPaths) -> Stri
     }
 
     lines.push(format!("Estado ADB    : {}", adb_state.summary()));
+    lines.push(format!(
+        "scrcpy-server : {}",
+        tools
+            .scrcpy_server
+            .as_deref()
+            .map(|p| format!("Disponible ({})", p.display()))
+            .unwrap_or_else(|| "No encontrado (instala paquete 'scrcpy')".to_string())
+    ));
     lines.push(format!("Runtime dir   : {}", paths.runtime_dir.display()));
     lines.push(format!("Log           : {}", paths.log_file.display()));
     lines.join("\n")
@@ -792,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_handles_sigterm_and_reaps_ffmpeg_children_and_adb_forwards() -> Result<()> {
+    fn supervisor_orchestrates_scrcpy_server_handles_sigterm_and_reaps_all_children() -> Result<()> {
         let tmp = env::temp_dir().join(format!("droidau-sup-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp)?;
@@ -804,13 +992,15 @@ mod tests {
         fs::create_dir_all(&bin_dir)?;
         let mock_video_dev = tmp.join("mock_video10");
         fs::write(&mock_video_dev, "")?;
+        let mock_server_jar = tmp.join("mock-scrcpy-server.jar");
+        fs::write(&mock_server_jar, "mockjar")?;
         let adb_log = tmp.join("adb.log");
 
         let adb = write_executable(
             &bin_dir,
             "adb",
             &format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\nMOCKSERIAL\\tdevice\\n'\nfi\nexit 0\n",
+                "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\nMOCKSERIAL\\tdevice\\n'\n  exit 0\nfi\nif [ \"$3\" = \"shell\" ]; then\n  case \"$4\" in\n    *grep\\ -q*)\n      exit 0\n      ;;\n    *0.0*)\n      echo 'Server version (5.1) does not match'\n      exit 1\n      ;;\n    *app_process*)\n      trap 'exit 0' TERM INT\n      while :; do sleep 0.1; done\n      ;;\n  esac\nfi\nexit 0\n",
                 adb_log.display()
             ),
         )?;
@@ -829,6 +1019,8 @@ mod tests {
             adb: Some(adb),
             ffmpeg: Some(ffmpeg),
             pactl: Some(pactl),
+            scrcpy_bin: None,
+            scrcpy_server: Some(mock_server_jar),
         };
         let cfg = StreamConfig {
             mode: TransportMode::Usb,
@@ -842,7 +1034,7 @@ mod tests {
             thread::spawn(move || run_supervisor_foreground_for_test(&cfg, &paths_bg, &tools_bg));
 
         let mut running_state = None;
-        for _ in 0..50 {
+        for _ in 0..60 {
             if let DaemonStatus::Running {
                 state,
                 video_alive,
@@ -875,6 +1067,8 @@ mod tests {
         assert!(!is_pid_alive_in_proc(a_pid));
 
         let adb_calls = fs::read_to_string(&adb_log)?;
+        assert!(adb_calls.contains("push"));
+        assert!(adb_calls.contains("localabstract:scrcpy_"));
         assert!(adb_calls.contains("forward --remove tcp:4747"));
         assert!(adb_calls.contains("forward --remove tcp:4748"));
 

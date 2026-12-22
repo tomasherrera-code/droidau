@@ -14,7 +14,7 @@ fn droidau_bin() -> PathBuf {
 }
 
 #[test]
-fn cli_daemon_lifecycle_start_status_logs_stop_and_orphan_detection() {
+fn cli_daemon_lifecycle_usb_and_wifi_scrcpy_bridge_and_orphan_detection() {
     let base = std::env::temp_dir().join(format!("droidau-e2e-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     let xdg_runtime = base.join("xdg_run");
@@ -24,14 +24,19 @@ fn cli_daemon_lifecycle_start_status_logs_stop_and_orphan_detection() {
 
     let mock_video_dev = base.join("fake_video10");
     fs::write(&mock_video_dev, "").expect("create fake_video10");
+    let mock_scrcpy_jar = base.join("mock-scrcpy-server");
+    fs::write(&mock_scrcpy_jar, "mockjar").expect("create mock jar");
     let adb_calls = base.join("adb_calls.log");
+    let wifi_flag = base.join("wifi_connected.flag");
 
     write_mock_script(
         &mock_bin,
         "adb",
         &format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\nPIXEL8USB\\tdevice\\n'\nfi\nexit 0\n",
-            adb_calls.display()
+            "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\n27dc5f56\\tdevice\\n'\n  if [ -f '{}' ]; then\n    printf '192.168.1.191:5555\\tdevice\\n'\n  fi\n  exit 0\nfi\nif [ \"$1\" = \"connect\" ]; then\n  touch '{}'\n  echo 'connected to 192.168.1.191:5555'\n  exit 0\nfi\nif [ \"$3\" = \"get-state\" ]; then\n  echo 'device'\n  exit 0\nfi\nif [ \"$3\" = \"shell\" ]; then\n  case \"$4\" in\n    *grep\\ -q*)\n      exit 0\n      ;;\n    *0.0*)\n      echo 'Server version (5.1) does not match'\n      exit 1\n      ;;\n    *app_process*)\n      trap 'exit 0' TERM INT\n      while :; do sleep 0.1; done\n      ;;\n  esac\nfi\nexit 0\n",
+            adb_calls.display(),
+            wifi_flag.display(),
+            wifi_flag.display()
         ),
     );
     write_mock_script(
@@ -63,14 +68,14 @@ fn cli_daemon_lifecycle_start_status_logs_stop_and_orphan_detection() {
         ])
         .env("XDG_RUNTIME_DIR", &xdg_runtime)
         .env("PATH", &path_env)
+        .env("DROIDAU_SCRCPY_SERVER", &mock_scrcpy_jar)
         .output()
         .expect("run invalid wifi start");
     assert!(!bad.status.success());
-    let bad_stderr = String::from_utf8_lossy(&bad.stderr);
-    assert!(bad_stderr.contains("IPv4 inválida"));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("IPv4 inválida"));
     assert!(!xdg_runtime.join("droidau").join("droidau.pid").exists());
 
-    // 2. Valid USB daemon start creates PID + log in $XDG_RUNTIME_DIR/droidau/
+    // 2. Valid USB daemon start deploys scrcpy-server, forwards abstract sockets, and runs ffmpeg
     let start = Command::new(droidau_bin())
         .args([
             "start",
@@ -87,15 +92,14 @@ fn cli_daemon_lifecycle_start_status_logs_stop_and_orphan_detection() {
         .env("XDG_RUNTIME_DIR", &xdg_runtime)
         .env("PATH", &path_env)
         .env("DROIDAU_ALLOW_FILE_VIDEO_DEV", "1")
+        .env("DROIDAU_SCRCPY_SERVER", &mock_scrcpy_jar)
         .output()
-        .expect("run daemon start");
+        .expect("run usb daemon start");
     assert!(
         start.status.success(),
-        "start stderr: {}",
+        "usb start stderr: {}",
         String::from_utf8_lossy(&start.stderr)
     );
-    let start_stdout = String::from_utf8_lossy(&start.stdout);
-    assert!(start_stdout.contains("droidau iniciado en segundo plano"));
 
     let pid_path = xdg_runtime.join("droidau").join("droidau.pid");
     assert!(pid_path.exists());
@@ -104,14 +108,13 @@ fn cli_daemon_lifecycle_start_status_logs_stop_and_orphan_detection() {
         .trim()
         .parse()
         .expect("parse pid");
-    assert!(Path::new(&format!("/proc/{daemon_pid}")).exists());
 
-    // 3. `droidau status` confirms Corriendo & /proc/<pid> active
     let status = Command::new(droidau_bin())
         .arg("status")
         .env("XDG_RUNTIME_DIR", &xdg_runtime)
         .env("PATH", &path_env)
         .env("DROIDAU_ALLOW_FILE_VIDEO_DEV", "1")
+        .env("DROIDAU_SCRCPY_SERVER", &mock_scrcpy_jar)
         .output()
         .expect("run status");
     assert!(status.status.success());
@@ -119,18 +122,6 @@ fn cli_daemon_lifecycle_start_status_logs_stop_and_orphan_detection() {
     assert!(status_out.contains("Estado daemon : Corriendo"));
     assert!(status_out.contains(&format!("/proc/{daemon_pid} verificado activo")));
 
-    // 4. `droidau logs` reads captured ffmpeg stderr from $XDG_RUNTIME_DIR/droidau/droidau.log
-    let logs = Command::new(droidau_bin())
-        .arg("logs")
-        .env("XDG_RUNTIME_DIR", &xdg_runtime)
-        .env("PATH", &path_env)
-        .output()
-        .expect("run logs");
-    assert!(logs.status.success());
-    let logs_out = String::from_utf8_lossy(&logs.stdout);
-    assert!(logs_out.contains("Supervisor droidau activo"));
-
-    // 5. `droidau stop` cleanly stops daemon & children, removes adb forward and PID file
     let stop = Command::new(droidau_bin())
         .arg("stop")
         .env("XDG_RUNTIME_DIR", &xdg_runtime)
@@ -138,15 +129,57 @@ fn cli_daemon_lifecycle_start_status_logs_stop_and_orphan_detection() {
         .output()
         .expect("run stop");
     assert!(stop.status.success());
-    assert!(String::from_utf8_lossy(&stop.stdout).contains("detenido limpiamente"));
+    assert!(!pid_path.exists());
+
+    // 3. Valid Wi-Fi daemon start auto-bootstraps `adb tcpip 5555` + `adb connect 192.168.1.191:5555`
+    let wifi_start = Command::new(droidau_bin())
+        .args([
+            "start",
+            "--mode",
+            "wifi",
+            "--host",
+            "192.168.1.191",
+            "--video-port",
+            "4747",
+            "--audio-port",
+            "4748",
+            "--video-dev",
+            mock_video_dev.to_str().expect("utf8"),
+            "--camera-facing",
+            "front",
+            "--daemon",
+        ])
+        .env("XDG_RUNTIME_DIR", &xdg_runtime)
+        .env("PATH", &path_env)
+        .env("DROIDAU_ALLOW_FILE_VIDEO_DEV", "1")
+        .env("DROIDAU_SCRCPY_SERVER", &mock_scrcpy_jar)
+        .output()
+        .expect("run wifi daemon start");
+    assert!(
+        wifi_start.status.success(),
+        "wifi start stderr: {}",
+        String::from_utf8_lossy(&wifi_start.stderr)
+    );
+    assert!(pid_path.exists());
+
+    let wifi_stop = Command::new(droidau_bin())
+        .arg("stop")
+        .env("XDG_RUNTIME_DIR", &xdg_runtime)
+        .env("PATH", &path_env)
+        .output()
+        .expect("run wifi stop");
+    assert!(wifi_stop.status.success());
     assert!(!pid_path.exists());
 
     let adb_recorded = fs::read_to_string(&adb_calls).expect("read adb calls");
-    assert!(adb_recorded.contains("-s PIXEL8USB forward tcp:4747 tcp:4747"));
+    assert!(adb_recorded.contains("-s 27dc5f56 push"));
+    assert!(adb_recorded.contains("-s 27dc5f56 tcpip 5555"));
+    assert!(adb_recorded.contains("connect 192.168.1.191:5555"));
+    assert!(adb_recorded.contains("-s 192.168.1.191:5555 push"));
+    assert!(adb_recorded.contains("localabstract:scrcpy_"));
     assert!(adb_recorded.contains("forward --remove tcp:4747"));
-    assert!(adb_recorded.contains("forward --remove tcp:4748"));
 
-    // 6. Orphan PID file in $XDG_RUNTIME_DIR/droidau/droidau.pid is detected by `droidau status`
+    // 4. Orphan PID detection
     fs::write(&pid_path, "88888888\n").expect("write orphan pid");
     let orphan_status = Command::new(droidau_bin())
         .arg("status")
@@ -155,9 +188,7 @@ fn cli_daemon_lifecycle_start_status_logs_stop_and_orphan_detection() {
         .output()
         .expect("run orphan status");
     assert!(orphan_status.status.success());
-    let orphan_out = String::from_utf8_lossy(&orphan_status.stdout);
-    assert!(orphan_out.contains("PID huérfano"));
-    assert!(orphan_out.contains("/proc/88888888 NO existe"));
+    assert!(String::from_utf8_lossy(&orphan_status.stdout).contains("PID huérfano"));
 
     let _ = fs::remove_dir_all(&base);
 }

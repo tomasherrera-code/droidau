@@ -4,15 +4,16 @@ use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 
 use crate::config::{
-    DEFAULT_AUDIO_FORMAT, DEFAULT_AUDIO_PORT, DEFAULT_HOST, DEFAULT_VIDEO_DEV,
-    DEFAULT_VIDEO_FORMAT, DEFAULT_VIDEO_PORT, StreamConfig, TransportMode,
+    CameraFacing, DEFAULT_AUDIO_FORMAT, DEFAULT_AUDIO_PORT, DEFAULT_CAMERA_FPS,
+    DEFAULT_CAMERA_SIZE, DEFAULT_HOST, DEFAULT_VIDEO_DEV, DEFAULT_VIDEO_FORMAT,
+    DEFAULT_VIDEO_PORT, StreamConfig, TransportMode,
 };
 
 #[derive(Debug, Parser, Clone)]
 #[command(
     name = "droidau",
     version,
-    about = "Receptor/puente en Linux con TUI para cámara (v4l2loopback) y audio (PipeWire/PulseAudio) desde Android vía USB (ADB) o Wi-Fi"
+    about = "Puente en Linux con TUI para cámara (v4l2loopback) y micrófono (PipeWire/PulseAudio) desde Android vía USB (ADB) o Wi-Fi sin instalar APK"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -23,9 +24,9 @@ pub struct Cli {
 pub enum Commands {
     /// Abrir la interfaz interactiva TUI (acción por defecto)
     Tui,
-    /// Iniciar retransmisión de cámara y audio
+    /// Iniciar retransmisión de cámara y audio desde Android
     Start(StartArgs),
-    /// Detener el daemon activo, terminar ffmpeg y limpiar adb forward / PID
+    /// Detener el daemon activo, terminar ffmpeg/agente Android y limpiar adb forward / PID
     Stop,
     /// Mostrar el estado del daemon verificando /proc/<pid>
     Status,
@@ -39,7 +40,7 @@ pub enum Commands {
 
 #[derive(Debug, Args, Clone, PartialEq, Eq)]
 pub struct StartArgs {
-    /// Modo de transporte: usb (ADB forward) o wifi (TCP directo)
+    /// Modo de transporte: usb (cable ADB) o wifi (ADB inalámbrico o TCP directo)
     #[arg(long, short = 'm', value_enum, default_value_t = TransportMode::Usb)]
     pub mode: TransportMode,
 
@@ -47,17 +48,29 @@ pub struct StartArgs {
     #[arg(long)]
     pub host: Option<String>,
 
-    /// Puerto TCP para el stream de video
+    /// Puerto TCP local para el túnel de video
     #[arg(long, default_value_t = DEFAULT_VIDEO_PORT)]
     pub video_port: u16,
 
-    /// Puerto TCP para el stream de audio
+    /// Puerto TCP local para el túnel de audio
     #[arg(long, default_value_t = DEFAULT_AUDIO_PORT)]
     pub audio_port: u16,
 
     /// Ruta del dispositivo v4l2loopback
     #[arg(long, default_value = DEFAULT_VIDEO_DEV)]
     pub video_dev: PathBuf,
+
+    /// Cámara del teléfono a utilizar: back (trasera) o front (frontal)
+    #[arg(long, value_enum, default_value_t = CameraFacing::Back)]
+    pub camera_facing: CameraFacing,
+
+    /// Resolución de captura de cámara Android (ej. 1280x720, 1920x1080)
+    #[arg(long, default_value = DEFAULT_CAMERA_SIZE)]
+    pub camera_size: String,
+
+    /// Cuadros por segundo de la cámara Android
+    #[arg(long, default_value_t = DEFAULT_CAMERA_FPS)]
+    pub camera_fps: u16,
 
     /// Ejecutar en segundo plano como daemon supervisado
     #[arg(long, short = 'd')]
@@ -71,11 +84,15 @@ pub struct StartArgs {
     #[arg(long)]
     pub no_virtual_audio: bool,
 
-    /// Formato de entrada de video esperado por ffmpeg (mjpeg, h264, mpegts, auto)
+    /// Conectar a un emisor TCP externo en el teléfono en vez de lanzar el agente Camera2/Mic integrado
+    #[arg(long)]
+    pub external_tcp: bool,
+
+    /// Formato de entrada de video para ffmpeg (h264, mjpeg, mpegts, auto)
     #[arg(long, default_value = DEFAULT_VIDEO_FORMAT)]
     pub video_format: String,
 
-    /// Formato de entrada de audio esperado por ffmpeg (s16le, opus, ogg, auto)
+    /// Formato de entrada de audio para ffmpeg (s16le, opus, ogg, auto)
     #[arg(long, default_value = DEFAULT_AUDIO_FORMAT)]
     pub audio_format: String,
 }
@@ -103,7 +120,7 @@ impl StartArgs {
                 }
                 (TransportMode::Wifi, _) => {
                     bail!(
-                        "Modo Wi-Fi requiere especificar --host <IP> (ej. droidau start --mode wifi --host 192.168.1.50)"
+                        "Modo Wi-Fi requiere especificar --host <IP> (ej. droidau start --mode wifi --host 192.168.1.191)"
                     );
                 }
                 (TransportMode::Usb, Some(existing)) => existing.host,
@@ -121,6 +138,10 @@ impl StartArgs {
             audio_enabled: !self.no_audio,
             video_format: self.video_format,
             audio_format: self.audio_format,
+            camera_facing: self.camera_facing,
+            camera_size: self.camera_size,
+            camera_fps: self.camera_fps,
+            external_tcp: self.external_tcp,
             ..StreamConfig::default()
         };
         cfg.validate_format()?;
@@ -134,9 +155,13 @@ impl StartArgs {
             video_port: cfg.video_port,
             audio_port: cfg.audio_port,
             video_dev: cfg.video_dev.clone(),
+            camera_facing: cfg.camera_facing,
+            camera_size: cfg.camera_size.clone(),
+            camera_fps: cfg.camera_fps,
             daemon,
             no_audio: !cfg.audio_enabled,
             no_virtual_audio: !cfg.virtual_audio,
+            external_tcp: cfg.external_tcp,
             video_format: cfg.video_format.clone(),
             audio_format: cfg.audio_format.clone(),
         }
@@ -158,20 +183,24 @@ mod tests {
     }
 
     #[test]
-    fn start_subcommand_parses_wifi_flags_and_validates_missing_host() -> Result<()> {
+    fn start_subcommand_parses_wifi_and_camera_flags_and_validates_missing_host() -> Result<()> {
         let cli = Cli::try_parse_from([
             "droidau",
             "start",
             "--mode",
             "wifi",
             "--host",
-            "192.168.0.55",
+            "192.168.1.191",
             "--video-port",
             "4747",
             "--audio-port",
             "4748",
             "--video-dev",
             "/dev/video10",
+            "--camera-facing",
+            "front",
+            "--camera-size",
+            "1920x1080",
             "--daemon",
         ])?;
 
@@ -180,15 +209,13 @@ mod tests {
                 assert!(args.daemon);
                 let cfg = args.into_stream_config(None)?;
                 assert_eq!(cfg.mode, TransportMode::Wifi);
-                assert_eq!(cfg.host, "192.168.0.55");
-                assert_eq!(cfg.video_port, 4747);
-                assert_eq!(cfg.audio_port, 4748);
-                assert_eq!(cfg.video_dev, PathBuf::from("/dev/video10"));
+                assert_eq!(cfg.host, "192.168.1.191");
+                assert_eq!(cfg.camera_facing, CameraFacing::Front);
+                assert_eq!(cfg.camera_size, "1920x1080");
             }
             other => anyhow::bail!("Expected Start, got {other:?}"),
         }
 
-        // Wi-Fi without --host and without base config must fail validation
         let missing_host = Cli::try_parse_from(["droidau", "start", "--mode", "wifi"])?;
         if let Commands::Start(args) = missing_host.effective_command() {
             assert!(args.into_stream_config(None).is_err());

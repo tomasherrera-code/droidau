@@ -1,50 +1,38 @@
-# 📱🎥 droidau — Receptor de Cámara y Audio Android para Arch Linux 🦀🐧
+# 📱🎥 droidau — Cámara y Micrófono Android en Arch Linux (Sin instalar APK) 🦀🐧
 
-> 🤖 **Proyecto de uso personal creado con IA:** Esta herramienta fue diseñada y construida para uso personal asistida por inteligencia artificial con **el modelo Gemini Carbon de Antigravity**, siguiendo un flujo estructurado de arquitectura, tests y verificación visual en terminal.
+> 🤖 **Herramienta de uso personal hecha con IA:** `droidau` fue diseñada y construida para uso personal utilizando inteligencia artificial (**el modelo Gemini Carbon de Antigravity**), combinando arquitectura de sistemas en Linux, tests automatizados, verificación visual de la TUI y pruebas reales sobre hardware Android por USB y Wi-Fi.
 
-`droidau` es un **receptor y puente nativo en Linux** (CLI + interfaz **TUI moderna** escrita en Rust) para retransmitir cámara y micrófono en tiempo real desde un teléfono Android hacia **Arch Linux** vía **cable USB (`adb forward`)** o **Wi-Fi (TCP)**:
+`droidau` convierte cualquier teléfono Android (Android 12+) en una **webcam HD (`v4l2loopback`) y micrófono virtual aislado (`PipeWire / PulseAudio`)** en **Arch Linux**, tanto por **cable USB** como por **Wi-Fi**, **sin instalar ninguna aplicación ni APK en el teléfono**:
 
-- 📷 **Cámara virtual:** inyecta el video en **`v4l2loopback`** (por defecto `/dev/video10`, listo para OBS, Meet, Zoom o Discord).
-- 🎙️ **Audio virtual aislado:** crea automáticamente un *null-sink* y micrófono virtual dedicado **`droidau_audio`** en **PipeWire / PulseAudio** (`pactl`) para no mezclar el micrófono del teléfono con el audio `default` de tu escritorio.
-- ⚡ **Baja latencia y segundo plano:** supervisa subprocesos `ffmpeg` (`-fflags nobuffer -flags low_delay`), soporta ejecución desacoplada como **daemon** (`setsid`) y permite pasar de la TUI a segundo plano con la tecla `d` **sin cortar un solo frame del stream**.
-- 📦 **100% ciudadano nativo de Arch Linux:** incluye `PKGBUILD` y unidad `systemd --user` para instalar con `makepkg -si` y desinstalar limpiamente con `sudo pacman -Rns droidau`.
+- 📷 **Cámara virtual `/dev/video10` (`Droidau Camera`):** captura `Camera2` codificada por hardware (`H.264`) desde la lente **trasera o frontal** del teléfono y la inyecta en `v4l2loopback` lista para OBS, Google Meet, Zoom, Discord o navegadores.
+- 🎙️ **Micrófono virtual aislado (`droidau_audio`):** captura el micrófono del teléfono en PCM `48000 Hz` estéreo y crea un *null-sink* + micrófono virtual dedicado en PipeWire/PulseAudio (`pactl`) sin mezclar con el sonido `default` de tu PC.
+- 📡 **USB y Wi-Fi automático:** detecta sola la IP Wi-Fi del teléfono y activa `adb tcpip 5555` + `adb connect` automáticamente para que puedas desenchufar el cable USB.
+- 🖥️ **TUI moderna + Modo Daemon real:** interfaz en `ratatui` + `crossterm` donde podés iniciar con `s`, alternar cámara trasera/frontal con `c` y mandar el stream a **segundo plano con `d` sin cortar un solo cuadro al salir**.
+- 📦 **Empaquetado 100% nativo para Arch Linux (`PKGBUILD`):** instala binario, servicio `systemd --user` y carga automática de `v4l2loopback` al arrancar; se desinstala limpio con `sudo pacman -Rns droidau`.
 
 ---
 
 ## 💡 ¿Cómo nació la idea a partir del prompt?
 
-La idea surgió de una necesidad concreta de uso personal en **Arch Linux**: reutilizar la cámara y el micrófono de un teléfono Android con baja latencia desde la terminal, evitando clientes propietarios pesados o scripts sueltos en `/usr/local/bin` que dejan procesos `ffmpeg` huérfanos y ensucian el sistema.
+La idea nació de una necesidad real de uso personal en **Arch Linux**: usar la cámara y el micrófono del teléfono Android desde la terminal con baja latencia, sin depender de clientes propietarios cerrados ni dejar binarios sueltos en `/usr/local/bin` o procesos `ffmpeg` huérfanos.
 
-En lugar de pedir código improvisado, el proyecto nació a partir de un **prompt arquitectónico detallado** entregado al **modelo Gemini Carbon de Antigravity**, definiendo 5 reglas de diseño claras:
+A partir de un **prompt arquitectónico estructurado** con **el modelo Gemini Carbon de Antigravity**, se definieron 5 pilares:
 
-1. 🛠️ **Orquestar herramientas reales de Linux** (`v4l2loopback`, `pactl` / PipeWire, `adb`, `ffmpeg`) en vez de reinventar códecs o el protocolo ADB desde cero.
-2. 🖥️ **TUI moderna y a prueba de fallos** (`ratatui` + `crossterm`) con bordes redondeados, colores oscuros sobrios, panel de estado y logs en vivo, y restauración garantizada del TTY (`Drop` guard + `panic` hook).
-3. 🔄 **Daemon real en Linux:** control de sesión con `setsid`, manejo limpio de señales (`SIGTERM`, `SIGINT`), verificación de procesos vivos en `/proc/<pid>` y detección de PIDs huérfanos.
-4. 📦 **Empaquetado limpio para `pacman`:** nada de binarios huérfanos; todo gestionado por `PKGBUILD` para que instalar y desinstalar sea estándar en Arch.
-5. 🦀 **Calidad estricta en Rust:** arquitectura modular (`main`, `cli`, `config`, `backend`, `daemon`, `tui`), cero `.unwrap()` en todo el código (`#![deny(clippy::unwrap_used)]`), tests de integración y validación con `clippy`.
-
-<details>
-<summary>📜 <b>Ver los pilares del prompt original con el que se construyó</b></summary>
-
-<br>
-
-- **Objetivo:** Construir `droidau`, herramienta CLI + TUI en Rust para retransmitir cámara y audio desde Android hacia Arch Linux por USB (`adb`) o Wi-Fi, con modo daemon y `PKGBUILD` nativo.
-- **Transporte y streaming:** `adb devices` + `adb forward` en USB, validación estricta IP/puertos en Wi-Fi, y `ffmpeg` con `-fflags nobuffer -flags low_delay` volcando `stderr` a `$XDG_RUNTIME_DIR/droidau/droidau.log`.
-- **Controles TUI:** `Tab` (sección), `s` (iniciar/detener), `d` (mandar a segundo plano sin cortar el stream), `m` (alternar USB/Wi-Fi), `r` (refrescar), `q` (salir).
-- **Subcomandos CLI:** `droidau tui`, `droidau start`, `droidau stop`, `droidau status`, `droidau logs`.
-- **Ciclo en Arch Linux:** instalar con `makepkg -si` (`/usr/bin/droidau`, `/usr/lib/systemd/user/droidau.service`, licencia MIT) y desinstalar con `sudo pacman -Rns droidau`.
-
-</details>
+1. 🛠️ **Orquestar herramientas reales de Linux** (`v4l2loopback`, `PipeWire/pactl`, `adb`, `scrcpy-server`, `ffmpeg`) en lugar de reinventar códecs desde cero.
+2. 🖥️ **TUI moderna y segura** (`ratatui` + `crossterm`) con bordes redondeados, paleta oscura sobria, logs en vivo y restauración garantizada del TTY (`Drop` guard + `panic` hook).
+3. 🔄 **Supervisor en segundo plano (`setsid`):** manejo limpio de señales (`SIGTERM`, `SIGINT`), validación real en `/proc/<pid>` y limpieza de PIDs huérfanos.
+4. 📦 **Ciudadano nativo de `pacman`:** todo empaquetado en `PKGBUILD` (incluyendo configuración de arranque para `/dev/video10`) para instalar con `makepkg -si` y borrar con `sudo pacman -Rns droidau`.
+5. 🦀 **Calidad estricta en Rust:** módulos desacoplados (`main`, `cli`, `config`, `backend`, `daemon`, `tui`), cero `.unwrap()` (`#![deny(clippy::unwrap_used)]`) y validación real en hardware por USB y Wi-Fi.
 
 ---
 
 ## 🐧📦 Instalación en Arch Linux
 
-> 💡 **Nota previa para `v4l2loopback-dkms`:** asegurate de tener instalados los headers de tu kernel actual (por ejemplo `sudo pacman -S linux-headers` o `linux-zen-headers`) para que DKMS compile el módulo de cámara virtual sin problemas.
+> 💡 **Requisito previo para `v4l2loopback-dkms`:** tené instalados los headers de tu kernel actual (por ejemplo `sudo pacman -S linux-headers` o `linux-cachyos-headers` / `linux-zen-headers`) para que DKMS compile el módulo de cámara virtual.
 
-### 1️⃣ Clonar el repositorio e instalar con `makepkg`
+### 1️⃣ Clonar (o actualizar) e instalar con `makepkg -si`
 
-`makepkg -si` resuelve las dependencias oficiales (`ffmpeg`, `android-tools`, `v4l2loopback-dkms`, `pipewire-pulse`, `libpulse`, `rust`, `cargo`), compila el binario optimizado con `cargo build --release --locked` y lo registra en `pacman`:
+`makepkg -si` instala automáticamente las dependencias oficiales de Arch (`ffmpeg`, `android-tools`, `scrcpy`, `v4l2loopback-dkms`, `pipewire-pulse`, `libpulse`, `rust`, `cargo`), compila en modo `--release --locked` e instala el paquete en `pacman`:
 
 ```bash
 git clone https://github.com/tomasherrera-code/droidau.git
@@ -52,139 +40,122 @@ cd droidau/packaging/arch
 makepkg -si
 ```
 
-### 2️⃣ Activar el módulo de cámara virtual (`v4l2loopback`)
+*(Si ya tenías una versión anterior clonada: `cd droidau && git pull && cd packaging/arch && makepkg -si`)*.
 
-Cargá el dispositivo `/dev/video10` en el kernel:
+### 2️⃣ Activar `/dev/video10` en la sesión actual
+
+El paquete instala `/usr/lib/modules-load.d/droidau.conf` y `/usr/lib/modprobe.d/droidau.conf` para que `/dev/video10` (**`Droidau Camera`**) **se cargue solo en cada arranque**. Para activarlo inmediatamente sin reiniciar:
 
 ```bash
 sudo modprobe v4l2loopback video_nr=10 card_label="Droidau Camera" exclusive_caps=1
 ```
 
-*(Opcional)* Si querés que `/dev/video10` se cargue automáticamente cada vez que encendés Arch Linux:
+---
 
-```bash
-echo "v4l2loopback" | sudo tee /etc/modules-load.d/droidau.conf
-echo 'options v4l2loopback video_nr=10 card_label="Droidau Camera" exclusive_caps=1' | sudo tee /etc/modprobe.d/droidau.conf
-```
+## 🚀 Cómo se usa paso a paso
 
-### 3️⃣ ¡Ejecutar `droidau`! 🚀
-
-```bash
-# Abrir la interfaz interactiva TUI
-droidau
-```
-
-### 🧹 Desinstalación limpia con `pacman`
-
-Como todo el paquete está gestionado por `pacman`, desinstalarlo no deja ningún archivo suelto en tu sistema:
-
-```bash
-# Si habilitaste el servicio opcional de usuario, desactivalo primero:
-systemctl --user disable --now droidau.service 2>/dev/null || true
-
-# Desinstalar droidau y sus dependencias huérfanas:
-sudo pacman -Rns droidau
-```
+### Paso previo en tu teléfono Android (una sola vez) 📱
+1. Abrí **Ajustes → Acerca del teléfono** y tocá 7 veces en **Número de compilación** ( o *Versión del SO*) para activar las **Opciones de desarrollador**.
+2. Entrá en **Opciones de desarrollador** y activá **Depuración por USB** *(en Xiaomi/MIUI/HyperOS o ROMs personalizadas, verificá que esté permitido mientras está conectado)*.
+3. Conectá el teléfono por USB a tu PC y tocá **«Permitir siempre desde esta computadora»** cuando aparezca el diálogo de clave RSA en la pantalla del móvil.
+   *(¡No tenés que instalar ninguna app en el teléfono!)*.
 
 ---
 
-## ⌨️ Uso de la Interfaz TUI y Comandos CLI
+### 🔌 Opción A: Usar por Cable USB (paso a paso)
 
-### Atajos en la TUI (`droidau` o `droidau tui`)
+#### Desde la interfaz TUI (recomendado):
+1. Ejecutá en tu terminal:
+   ```bash
+   droidau
+   ```
+2. Verificá en el panel **Estado en vivo** que `ADB` aparezca **`● Autorizado`** y `v4l2loopback` aparezca **`● Disponible (/dev/video10)`**.
+3. *(Opcional)* Presioná **`c`** para elegir entre lente **Trasera** o **Frontal**.
+4. Presioná **`s`** para **iniciar** la transmisión: en ~1 segundo vas a ver `Daemon: ● Corriendo` y ambos `ffmpeg video` y `ffmpeg audio` en `● Activo`.
+5. Si querés cerrar la terminal y **dejar la cámara y el micrófono funcionando en segundo plano**, presioná **`d`** (*Daemon 2º plano*). Si querés detener todo y salir, presioná **`q`**.
 
-| Tecla | Acción |
-|-------|--------|
-| `Tab` / `Shift+Tab` | Cambiar de sección (`Configuración` → `Estado en vivo` → `Logs en vivo`) |
-| `↑`/`↓` o `j`/`k` | Moverse entre campos editables o desplazar los logs |
-| `Enter` o `e` | Editar el campo seleccionado (`Host / IP`, `Puerto video`, `Puerto audio`, `/dev/video*`) o alternar opción |
-| `m` | Alternar modo **USB (ADB)** ↔ **Wi-Fi** |
-| `s` | Iniciar o detener la retransmisión |
-| `d` | **Mandar a segundo plano (daemon)** y cerrar la TUI **sin cortar el stream** |
-| `r` | Refrescar estado en vivo (`adb`, `/proc/<pid>`, `v4l2loopback`, logs) |
-| `q` / `Ctrl+C` | Salir de la TUI restaurando siempre la terminal |
-
-### Comandos CLI y Modo Daemon
-
+#### Desde la línea de comandos (CLI):
 ```bash
-# Iniciar por cable USB (ADB) en segundo plano (daemon)
-droidau start --mode usb --video-port 4747 --audio-port 4748 --video-dev /dev/video10 --daemon
+# Iniciar cámara trasera + micrófono por USB en segundo plano
+droidau start --mode usb --camera-facing back --daemon
 
-# Iniciar por Wi-Fi validando IP y puertos en segundo plano
-droidau start --mode wifi --host 192.168.1.50 --video-port 4747 --audio-port 4748 --video-dev /dev/video10 --daemon
+# O cámara frontal (selfie) en 1920x1080
+droidau start --mode usb --camera-facing front --camera-size 1920x1080 --daemon
 
-# Consultar estado real (verifica /proc/<pid> y detecta PIDs huérfanos)
+# Ver estado en vivo (/proc/<pid>, cámara, ADB y subprocesos)
 droidau status
 
-# Ver últimas líneas del log ($XDG_RUNTIME_DIR/droidau/droidau.log)
+# Ver logs en tiempo real
 droidau logs
-droidau logs -n 80
 
-# Detener limpiamente daemon, hijos ffmpeg, adb forward, audio virtual y PID
+# Detener limpiamente todo
 droidau stop
 ```
 
-### ⚙️ Servicio opcional con `systemd --user`
+---
 
-El paquete instala `/usr/lib/systemd/user/droidau.service`:
+### 📶 Opción B: Usar por Wi-Fi sin cables (paso a paso)
+
+1. **Conecta el cable USB un segundo la primera vez** tras reiniciar el teléfono (con el teléfono y tu PC conectados a la misma red Wi-Fi).
+2. Abrí `droidau`:
+   - La TUI **detecta automáticamente la IP Wi-Fi de tu teléfono** (ej. `192.168.1.191`) y la completa en `Host / IP`.
+   - Presioná **`m`** para cambiar el modo a **`● Wi-Fi`**.
+   - Presioná **`s`** (o **`d`** para segundo plano): `droidau` activa automáticamente `adb tcpip 5555` en el teléfono y establece el enlace inalámbrico `<IP>:5555`.
+3. **¡Ya podés desenchufar el cable USB!** 🎉 Mientras el teléfono no se reinicie, podés iniciar y detener `droidau` por Wi-Fi cuantas veces quieras sin volver a conectar el cable:
 
 ```bash
-systemctl --user daemon-reload
-systemctl --user enable --now droidau.service
-systemctl --user status droidau.service
-```
+# Iniciar directamente por Wi-Fi desde CLI
+droidau start --mode wifi --host 192.168.1.191 --camera-facing front --daemon
 
-Para personalizar el modo o la IP del servicio sin editar archivos de `/usr/lib`, creá `~/.config/droidau/droidau.env`:
-
-```ini
-DROIDAU_ARGS=--mode wifi --host 192.168.1.50 --video-port 4747 --audio-port 4748 --video-dev /dev/video10
+# Verificar estado y detener cuando termines
+droidau status
+droidau stop
 ```
 
 ---
 
-## 📡 Protocolo esperado desde el teléfono Android
+### 🎬 Paso final: Seleccionar cámara y micrófono en tus apps
 
-`droidau` funciona como **receptor/puente en Linux**. Espera que la app o servidor emisor en Android exponga sockets TCP para video y audio:
-
-| Canal | Puerto por defecto | Modo USB (`--mode usb`) | Modo Wi-Fi (`--mode wifi`) | Salida en Linux |
-|-------|--------------------|-------------------------|----------------------------|-----------------|
-| 🎥 **Video** | `4747` | `adb forward tcp:4747 tcp:4747` → `tcp://127.0.0.1:4747` | `tcp://<IP_ANDROID>:4747` | `/dev/video10` (`v4l2loopback`, `yuv420p`) |
-| 🎙️ **Audio** | `4748` | `adb forward tcp:4748 tcp:4748` → `tcp://127.0.0.1:4748` | `tcp://<IP_ANDROID>:4748` | Sink virtual `droidau_audio` (PipeWire/PulseAudio) |
-
-- **Formatos de video (`--video-format`, por defecto `mjpeg`):** `mjpeg`, `h264` (Annex-B crudo), `mpegts` o `auto`.
-- **Formatos de audio (`--audio-format`, por defecto `s16le`):** `s16le` (PCM 16-bit LE, `44100 Hz`, mono), `opus`, `ogg`, `aac`, `mp3` o `auto`.
-- **Solo cámara (sin audio):** agregá `--no-audio` en `droidau start`.
+- 🎥 **En OBS Studio / Zoom / Google Meet / Discord:**
+  - **Cámara:** elegí **`Droidau Camera`** (`/dev/video10`).
+  - **Micrófono:** elegí **`Droidau_Microphone`** (`droidau_audio_mic` o *Monitor of Droidau_Audio*).
+- 🧪 **Probar vista previa rápida desde terminal:**
+  ```bash
+  ffplay -fflags nobuffer -flags low_delay /dev/video10
+  ```
 
 ---
 
-## 🛠️ Compilación manual y prueba rápida sin teléfono
+## ⌨️ Referencia rápida de atajos en la TUI
 
-Si querés compilar desde el código fuente sin instalar el paquete todavía:
+| Tecla | Acción |
+|-------|--------|
+| `Tab` / `Shift+Tab` | Cambiar de panel (`Configuración` → `Estado en vivo` → `Logs en vivo`) |
+| `↑`/`↓` o `j`/`k` | Moverse entre campos en `Configuración` o desplazar `Logs` |
+| `Enter` o `e` | Editar campo seleccionado (`Host / IP`, puertos, `/dev/video*`) o alternar opción |
+| `m` | Alternar transporte **USB (ADB)** ↔ **Wi-Fi** |
+| `c` | Alternar lente **Trasera (`back`)** ↔ **Frontal (`front`)** |
+| `s` | Iniciar / detener el stream |
+| `d` | **Mandar a segundo plano (daemon)** y cerrar la TUI **sin cortar el stream** |
+| `r` | Refrescar estado y re-detectar IP Wi-Fi del teléfono |
+| `q` / `Ctrl+C` | Salir de la TUI (restaura siempre el TTY con `Drop` guard + `panic` hook) |
+
+---
+
+## 🛠️ Qué se corrigió en `v0.2.0`
+
+1. **Agente integrado Camera2 + Micrófono sin APK (`scrcpy-server`):** en `v0.1.0` `adb forward` redirigía a `tcp:4747`/`4748` esperando una app externa en el móvil; sin emisor activo, el socket cerraba con `0 bytes` (`EOF`) causando `Output file does not contain any stream (exit status: 234)` en video y `Output file is empty` en audio. Ahora `droidau` despliega automáticamente `scrcpy-server` (`raw_stream=true`) vía ADB y sincroniza la apertura del socket abstracto en `/proc/net/unix` antes de lanzar `ffmpeg`.
+2. **Sondeo H.264 de baja latencia y timestamps en FFmpeg 8:** se configuró `video_codec_options=i-frame-interval=1` en el codificador hardware de Android junto con `-probesize 1048576 -analyzeduration 3000000 -use_wallclock_as_timestamps 1` y `-vf format=yuv420p`, evitando que `-fflags nobuffer` dejara el stream sin dimensiones (`unspecified size`) o sin `PTS` monotónicos hacia `v4l2loopback`.
+3. **Audio nativo Android `48000 Hz` estéreo:** alineado el pipeline PCM `s16le` con la salida cruda real de `AudioRecord` (`48 kHz`, `2` canales) hacia el sink virtual `droidau_audio` en PipeWire.
+4. **ADB Wi-Fi automático y persistencia de `/dev/video10`:** auto-detección de la IP `wlan0` del teléfono, activación automática de `adb tcpip 5555` + `adb connect`, e instalación de `/usr/lib/modules-load.d/droidau.conf` y `/usr/lib/modprobe.d/droidau.conf` en el paquete de Arch Linux.
+
+---
+
+## 🧹 Desinstalación limpia con `pacman`
 
 ```bash
-cargo check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo build --release
-```
-
-Para probar la cámara virtual localmente simulando un emisor Android por TCP:
-
-```bash
-# 1. Cargar v4l2loopback
-sudo modprobe v4l2loopback video_nr=10 card_label="Droidau Camera" exclusive_caps=1
-
-# 2. En otra terminal, emitir un patrón de prueba MJPEG en TCP 4747
-ffmpeg -re -f lavfi -i testsrc=size=1280x720:rate=30 -f mjpeg "tcp://127.0.0.1:4747?listen=1"
-
-# 3. Conectar droidau al emisor local en segundo plano
-./target/release/droidau start --mode wifi --host 127.0.0.1 --no-audio --daemon
-./target/release/droidau status
-
-# 4. Visualizar la cámara virtual /dev/video10
-ffplay /dev/video10
-
-# 5. Detener limpiamente
-./target/release/droidau stop
+systemctl --user disable --now droidau.service 2>/dev/null || true
+sudo pacman -Rns droidau
 ```
 
 ---

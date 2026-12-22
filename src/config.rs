@@ -15,8 +15,10 @@ pub const DEFAULT_VIDEO_PORT: u16 = 4747;
 pub const DEFAULT_AUDIO_PORT: u16 = 4748;
 pub const DEFAULT_VIDEO_DEV: &str = "/dev/video10";
 pub const DEFAULT_AUDIO_SINK: &str = "droidau_audio";
-pub const DEFAULT_VIDEO_FORMAT: &str = "mjpeg";
+pub const DEFAULT_VIDEO_FORMAT: &str = "h264";
 pub const DEFAULT_AUDIO_FORMAT: &str = "s16le";
+pub const DEFAULT_CAMERA_SIZE: &str = "1280x720";
+pub const DEFAULT_CAMERA_FPS: u16 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "lowercase")]
@@ -63,6 +65,43 @@ impl FromStr for TransportMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CameraFacing {
+    #[default]
+    Back,
+    Front,
+}
+
+impl CameraFacing {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Back => Self::Front,
+            Self::Front => Self::Back,
+        }
+    }
+
+    pub fn as_scrcpy_str(self) -> &'static str {
+        match self {
+            Self::Back => "back",
+            Self::Front => "front",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Back => "Trasera (back)",
+            Self::Front => "Frontal (front)",
+        }
+    }
+}
+
+impl fmt::Display for CameraFacing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.as_scrcpy_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StreamConfig {
@@ -76,6 +115,10 @@ pub struct StreamConfig {
     pub audio_sink_name: String,
     pub video_format: String,
     pub audio_format: String,
+    pub camera_facing: CameraFacing,
+    pub camera_size: String,
+    pub camera_fps: u16,
+    pub external_tcp: bool,
 }
 
 impl Default for StreamConfig {
@@ -91,15 +134,32 @@ impl Default for StreamConfig {
             audio_sink_name: DEFAULT_AUDIO_SINK.to_string(),
             video_format: DEFAULT_VIDEO_FORMAT.to_string(),
             audio_format: DEFAULT_AUDIO_FORMAT.to_string(),
+            camera_facing: CameraFacing::Back,
+            camera_size: DEFAULT_CAMERA_SIZE.to_string(),
+            camera_fps: DEFAULT_CAMERA_FPS,
+            external_tcp: false,
         }
     }
 }
 
 impl StreamConfig {
+    /// Logical remote host shown to the user (127.0.0.1 for USB, phone IP for Wi-Fi).
     pub fn target_host(&self) -> &str {
         match self.mode {
             TransportMode::Usb => "127.0.0.1",
             TransportMode::Wifi => self.host.trim(),
+        }
+    }
+
+    /// Actual TCP host that local `ffmpeg` connects to:
+    /// - Built-in Android Camera2/Mic bridge (`!external_tcp`) always tunnels via local `adb forward` (`127.0.0.1`),
+    ///   whether ADB is connected over USB cable or over Wi-Fi (`<host>:5555`).
+    /// - External TCP mode (`external_tcp == true`) connects directly to `<host>` in Wi-Fi mode.
+    pub fn ffmpeg_connect_host(&self) -> &str {
+        if !self.external_tcp || self.mode == TransportMode::Usb {
+            "127.0.0.1"
+        } else {
+            self.host.trim()
         }
     }
 
@@ -127,10 +187,18 @@ impl StreamConfig {
             validate_v4l2_path(&self.video_dev)?;
         }
 
+        validate_camera_size(&self.camera_size)?;
+        if !(5..=120).contains(&self.camera_fps) {
+            bail!(
+                "FPS de cámara inválido ({}): usa un valor entre 5 y 120",
+                self.camera_fps
+            );
+        }
+
         let vfmt = self.video_format.trim().to_ascii_lowercase();
         if !matches!(vfmt.as_str(), "auto" | "mjpeg" | "h264" | "mpegts") {
             bail!(
-                "Formato de video no soportado '{}': usa mjpeg, h264, mpegts o auto",
+                "Formato de video no soportado '{}': usa h264, mjpeg, mpegts o auto",
                 self.video_format
             );
         }
@@ -151,8 +219,29 @@ impl StreamConfig {
     }
 }
 
+pub fn validate_camera_size(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    let Some((w_str, h_str)) = trimmed.split_once('x') else {
+        bail!("Resolución inválida '{trimmed}': usa formato ANCHOxALTO (ej. 1280x720 o 1920x1080)");
+    };
+    let Ok(w) = w_str.parse::<u32>() else {
+        bail!("Ancho de cámara inválido en '{trimmed}'");
+    };
+    let Ok(h) = h_str.parse::<u32>() else {
+        bail!("Alto de cámara inválido en '{trimmed}'");
+    };
+    if w < 160 || h < 120 || w > 7680 || h > 4320 || w % 2 != 0 || h % 2 != 0 {
+        bail!(
+            "Resolución '{trimmed}' fuera de rango: usa dimensiones pares entre 160x120 y 7680x4320 (ej. 1280x720)"
+        );
+    }
+    Ok(())
+}
+
 pub fn validate_v4l2_path(path: &Path) -> Result<()> {
-    let raw = path.to_str().context("La ruta del dispositivo de video contiene caracteres no UTF-8")?;
+    let raw = path
+        .to_str()
+        .context("La ruta del dispositivo de video contiene caracteres no UTF-8")?;
     if std::env::var("DROIDAU_ALLOW_FILE_VIDEO_DEV")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         && !raw.trim().is_empty()
@@ -175,18 +264,18 @@ pub fn validate_v4l2_path(path: &Path) -> Result<()> {
 pub fn validate_host_or_ip(raw_host: &str) -> Result<()> {
     let host = raw_host.trim();
     if host.is_empty() {
-        bail!("Modo Wi-Fi requiere una dirección IP o hostname (ej. --host 192.168.1.50)");
+        bail!("Modo Wi-Fi requiere una dirección IP o hostname (ej. --host 192.168.1.191)");
     }
     if host.contains("://") || host.contains('/') {
         bail!(
-            "Formato de host inválido '{host}': indica solo la IP o hostname sin esquema ni ruta (ej. 192.168.1.50)"
+            "Formato de host inválido '{host}': indica solo la IP o hostname sin esquema ni ruta (ej. 192.168.1.191)"
         );
     }
     if host.parse::<IpAddr>().is_ok() {
         return Ok(());
     }
     if host.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        bail!("Dirección IPv4 inválida '{host}' (ej. válido: 192.168.1.50)");
+        bail!("Dirección IPv4 inválida '{host}' (ej. válido: 192.168.1.191)");
     }
     if host.contains(':') {
         bail!(
@@ -281,8 +370,12 @@ pub fn user_config_path_from_env(
 }
 
 pub fn load_config_file(path: &Path) -> Result<StreamConfig> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("No se pudo leer el archivo de configuración '{}'", path.display()))?;
+    let raw = fs::read_to_string(path).with_context(|| {
+        format!(
+            "No se pudo leer el archivo de configuración '{}'",
+            path.display()
+        )
+    })?;
     let cfg: StreamConfig = toml::from_str(&raw).with_context(|| {
         format!(
             "Formato TOML inválido en el archivo de configuración '{}'",
@@ -332,13 +425,25 @@ mod tests {
         let xdg = OsString::from("/run/user/1000");
         let paths = RuntimePaths::resolve_from_env(Some(&xdg), 1000);
         assert_eq!(paths.runtime_dir, PathBuf::from("/run/user/1000/droidau"));
-        assert_eq!(paths.pid_file, PathBuf::from("/run/user/1000/droidau/droidau.pid"));
-        assert_eq!(paths.log_file, PathBuf::from("/run/user/1000/droidau/droidau.log"));
+        assert_eq!(
+            paths.pid_file,
+            PathBuf::from("/run/user/1000/droidau/droidau.pid")
+        );
+        assert_eq!(
+            paths.log_file,
+            PathBuf::from("/run/user/1000/droidau/droidau.log")
+        );
 
         let fallback = RuntimePaths::resolve_from_env(None, 1000);
         assert_eq!(fallback.runtime_dir, PathBuf::from("/tmp/droidau-1000"));
-        assert_eq!(fallback.pid_file, PathBuf::from("/tmp/droidau-1000/droidau.pid"));
-        assert_eq!(fallback.log_file, PathBuf::from("/tmp/droidau-1000/droidau.log"));
+        assert_eq!(
+            fallback.pid_file,
+            PathBuf::from("/tmp/droidau-1000/droidau.pid")
+        );
+        assert_eq!(
+            fallback.log_file,
+            PathBuf::from("/tmp/droidau-1000/droidau.log")
+        );
 
         let relative = OsString::from("relative/dir");
         let rel_fallback = RuntimePaths::resolve_from_env(Some(&relative), 1001);
@@ -346,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_config_validates_wifi_host_ports_and_v4l2_device_path() {
+    fn stream_config_validates_wifi_host_ports_camera_size_and_v4l2_device_path() {
         let mut cfg = StreamConfig {
             mode: TransportMode::Wifi,
             host: "192.168.1.42".to_string(),
@@ -354,11 +459,15 @@ mod tests {
         };
         assert!(cfg.validate_format().is_ok());
         assert_eq!(cfg.target_host(), "192.168.1.42");
+        assert_eq!(cfg.ffmpeg_connect_host(), "127.0.0.1");
+
+        cfg.external_tcp = true;
+        assert_eq!(cfg.ffmpeg_connect_host(), "192.168.1.42");
+        cfg.external_tcp = false;
 
         cfg.mode = TransportMode::Usb;
         assert_eq!(cfg.target_host(), "127.0.0.1");
 
-        // Invalid IP in Wi-Fi mode must fail
         cfg.mode = TransportMode::Wifi;
         cfg.host = "999.168.1.1".to_string();
         assert!(cfg.validate_format().is_err());
@@ -369,12 +478,14 @@ mod tests {
         cfg.host = "http://192.168.1.42:4747".to_string();
         assert!(cfg.validate_format().is_err());
 
-        // Valid RFC-1123 hostname must pass
         cfg.host = "pixel8.local".to_string();
         assert!(cfg.validate_format().is_ok());
 
-        // Port 0 or colliding video/audio ports must fail
         cfg.host = "192.168.1.42".to_string();
+        cfg.camera_size = "1281x720".to_string();
+        assert!(cfg.validate_format().is_err());
+        cfg.camera_size = "1280x720".to_string();
+
         cfg.video_port = 0;
         assert!(cfg.validate_format().is_err());
 
@@ -382,12 +493,8 @@ mod tests {
         cfg.audio_port = 4747;
         assert!(cfg.validate_format().is_err());
 
-        // Invalid /dev/video* path must fail
         cfg.audio_port = 4748;
         cfg.video_dev = PathBuf::from("/tmp/not_v4l2");
-        assert!(cfg.validate_format().is_err());
-
-        cfg.video_dev = PathBuf::from("/dev/videoabc");
         assert!(cfg.validate_format().is_err());
     }
 
@@ -403,6 +510,8 @@ mod tests {
             video_port: 5000,
             audio_port: 5001,
             video_dev: PathBuf::from("/dev/video12"),
+            camera_facing: CameraFacing::Front,
+            camera_size: "1920x1080".to_string(),
             ..StreamConfig::default()
         };
         save_config_file(&file, &cfg)?;

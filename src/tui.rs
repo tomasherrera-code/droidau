@@ -15,11 +15,11 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::backend::{
     AdbState, ToolPaths, V4l2Status, allow_regular_file_video_dev, append_log_line,
-    probe_adb_state, probe_v4l2_device, read_log_tail,
+    is_tcp_adb_serial, probe_adb_state, probe_phone_wifi_ip, probe_v4l2_device, read_log_tail,
 };
 use crate::config::{
-    RuntimePaths, StreamConfig, TransportMode, load_or_default_config, save_config_file,
-    user_config_path,
+    CameraFacing, DEFAULT_HOST, RuntimePaths, StreamConfig, TransportMode, load_or_default_config,
+    save_config_file, user_config_path,
 };
 use crate::daemon::{
     DaemonStatus, format_uptime, inspect_daemon_status, spawn_daemon_background, stop_daemon,
@@ -27,7 +27,6 @@ use crate::daemon::{
 
 static PANIC_HOOK_INIT: Once = Once::new();
 
-// Sober dark palette tokens (IDE-in-terminal craft)
 const BG_CANVAS: Color = Color::Rgb(14, 17, 23);
 const BG_SURFACE: Color = Color::Rgb(20, 25, 34);
 const BG_BAR: Color = Color::Rgb(24, 30, 42);
@@ -62,7 +61,8 @@ struct TerminalGuard {
 impl TerminalGuard {
     fn enter() -> Result<Self> {
         install_panic_hook();
-        enable_raw_mode().context("No se pudo activar raw mode en la terminal (¿hay un TTY activo?)")?;
+        enable_raw_mode()
+            .context("No se pudo activar raw mode en la terminal (¿hay un TTY activo?)")?;
         let mut stdout = io::stdout();
         if let Err(err) = execute!(stdout, EnterAlternateScreen, Hide) {
             let _ = disable_raw_mode();
@@ -113,6 +113,7 @@ impl ActiveSection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigField {
     Mode,
+    CameraFacing,
     Host,
     VideoPort,
     AudioPort,
@@ -121,8 +122,9 @@ pub enum ConfigField {
 }
 
 impl ConfigField {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Mode,
+        Self::CameraFacing,
         Self::Host,
         Self::VideoPort,
         Self::AudioPort,
@@ -131,18 +133,12 @@ impl ConfigField {
     ];
 
     fn next(self) -> Self {
-        let idx = Self::ALL
-            .iter()
-            .position(|f| *f == self)
-            .unwrap_or(0);
+        let idx = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
         Self::ALL[(idx + 1) % Self::ALL.len()]
     }
 
     fn prev(self) -> Self {
-        let idx = Self::ALL
-            .iter()
-            .position(|f| *f == self)
-            .unwrap_or(0);
+        let idx = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
         Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 }
@@ -162,6 +158,7 @@ pub struct TuiApp {
     pub banner: Option<(bool, String)>,
     pub session_attached: bool,
     pub should_quit: bool,
+    pub wifi_ip_probed: bool,
 }
 
 impl TuiApp {
@@ -181,6 +178,7 @@ impl TuiApp {
             banner: None,
             session_attached: false,
             should_quit: false,
+            wifi_ip_probed: false,
         }
     }
 
@@ -188,6 +186,20 @@ impl TuiApp {
         self.tools = ToolPaths::discover();
         self.daemon_status = inspect_daemon_status(&self.paths);
         self.adb_state = probe_adb_state(&self.tools);
+
+        if !self.wifi_ip_probed
+            && self.config.host == DEFAULT_HOST
+            && let (Some(adb_bin), AdbState::Authorized { serials }) =
+                (self.tools.adb.as_deref(), &self.adb_state)
+            && let Some(usb_serial) = serials.iter().find(|s| !is_tcp_adb_serial(s))
+        {
+            self.wifi_ip_probed = true;
+            if let Some(detected_ip) = probe_phone_wifi_ip(adb_bin, usb_serial) {
+                self.config.host = detected_ip;
+                self.persist_config_best_effort();
+            }
+        }
+
         let active_vdev = match &self.daemon_status {
             DaemonStatus::Running { state, .. } => &state.video_dev,
             _ => &self.config.video_dev,
@@ -210,6 +222,14 @@ impl TuiApp {
                 self.banner = Some((
                     true,
                     format!("Modo cambiado a {}", self.config.mode.label()),
+                ));
+            }
+            ConfigField::CameraFacing => {
+                self.config.camera_facing = self.config.camera_facing.toggle();
+                self.persist_config_best_effort();
+                self.banner = Some((
+                    true,
+                    format!("Cámara seleccionada: {}", self.config.camera_facing.label()),
                 ));
             }
             ConfigField::VirtualAudio => {
@@ -271,7 +291,7 @@ impl TuiApp {
             ConfigField::VideoDev => {
                 candidate.video_dev = PathBuf::from(trimmed);
             }
-            ConfigField::Mode | ConfigField::VirtualAudio => {}
+            ConfigField::Mode | ConfigField::CameraFacing | ConfigField::VirtualAudio => {}
         }
 
         match candidate.validate_format() {
@@ -359,9 +379,7 @@ impl TuiApp {
     }
 
     fn request_quit(&mut self) {
-        if self.session_attached
-            && matches!(self.daemon_status, DaemonStatus::Running { .. })
-        {
+        if self.session_attached && matches!(self.daemon_status, DaemonStatus::Running { .. }) {
             let _ = stop_daemon(&self.paths, &self.tools);
             self.session_attached = false;
         }
@@ -424,6 +442,14 @@ impl TuiApp {
                     format!("Modo alternado a {}", self.config.mode.label()),
                 ));
             }
+            KeyCode::Char('c') => {
+                self.config.camera_facing = self.config.camera_facing.toggle();
+                self.persist_config_best_effort();
+                self.banner = Some((
+                    true,
+                    format!("Cámara alternada a {}", self.config.camera_facing.label()),
+                ));
+            }
             KeyCode::Char('s') => {
                 self.toggle_start_stop();
             }
@@ -431,6 +457,7 @@ impl TuiApp {
                 self.detach_to_daemon();
             }
             KeyCode::Char('r') => {
+                self.wifi_ip_probed = false;
                 self.refresh_snapshot();
                 self.banner = Some((true, "Estado actualizado".to_string()));
             }
@@ -522,7 +549,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &TuiApp) {
 
     let left_text = if area.width >= 78 {
         format!(
-            " droidau v{} │ Receptor Cámara + Audio Android",
+            " droidau v{} │ Puente Cámara + Micrófono Android",
             env!("CARGO_PKG_VERSION")
         )
     } else {
@@ -561,7 +588,7 @@ fn render_body(frame: &mut Frame, area: Rect, app: &TuiApp) {
     if area.width >= 92 {
         let rows = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(8), Constraint::Min(6)])
+            .constraints([Constraint::Length(9), Constraint::Min(6)])
             .split(area);
         let top_cols = Layout::default()
             .direction(Direction::Horizontal)
@@ -575,7 +602,7 @@ fn render_body(frame: &mut Frame, area: Rect, app: &TuiApp) {
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(8),
+                Constraint::Length(9),
                 Constraint::Length(8),
                 Constraint::Min(4),
             ])
@@ -621,7 +648,18 @@ fn render_config_pane(frame: &mut Frame, area: Rect, app: &TuiApp) {
         Span::styled("○ Wi-Fi", Style::default().fg(FG_MUTED))
     };
 
-    let mut lines = Vec::with_capacity(6);
+    let back_chip = if app.config.camera_facing == CameraFacing::Back {
+        Span::styled("● Trasera", Style::default().fg(ACCENT).bold())
+    } else {
+        Span::styled("○ Trasera", Style::default().fg(FG_MUTED))
+    };
+    let front_chip = if app.config.camera_facing == CameraFacing::Front {
+        Span::styled("● Frontal", Style::default().fg(ACCENT).bold())
+    } else {
+        Span::styled("○ Frontal", Style::default().fg(FG_MUTED))
+    };
+
+    let mut lines = Vec::with_capacity(7);
     for field in ConfigField::ALL {
         let is_selected = focused && app.selected_field == field;
         let marker = if is_selected { "▸ " } else { "  " };
@@ -632,6 +670,7 @@ fn render_config_pane(frame: &mut Frame, area: Rect, app: &TuiApp) {
         };
         let label = match field {
             ConfigField::Mode => "Modo          ",
+            ConfigField::CameraFacing => "Lente móvil   ",
             ConfigField::Host => "Host / IP     ",
             ConfigField::VideoPort => "Puerto video  ",
             ConfigField::AudioPort => "Puerto audio  ",
@@ -654,6 +693,16 @@ fn render_config_pane(frame: &mut Frame, area: Rect, app: &TuiApp) {
             ]));
             continue;
         }
+        if field == ConfigField::CameraFacing {
+            lines.push(Line::from(vec![
+                Span::styled(marker, marker_style),
+                Span::styled(label, label_style),
+                back_chip.clone(),
+                Span::styled("  ", Style::default()),
+                front_chip.clone(),
+            ]));
+            continue;
+        }
 
         let is_editing = is_selected && app.edit_buffer.is_some();
         let raw_val = if let Some(buf) = &app.edit_buffer
@@ -664,7 +713,7 @@ fn render_config_pane(frame: &mut Frame, area: Rect, app: &TuiApp) {
             match field {
                 ConfigField::Host => {
                     if app.config.mode == TransportMode::Usb {
-                        format!("{} (vía adb 127.0.0.1)", app.config.host)
+                        format!("{} (túnel USB 127.0.0.1)", app.config.host)
                     } else {
                         app.config.host.clone()
                     }
@@ -679,7 +728,7 @@ fn render_config_pane(frame: &mut Frame, area: Rect, app: &TuiApp) {
                         "○ default".to_string()
                     }
                 }
-                ConfigField::Mode => String::new(),
+                ConfigField::Mode | ConfigField::CameraFacing => String::new(),
             }
         };
 
@@ -889,13 +938,14 @@ fn render_shortcut_bar(frame: &mut Frame, area: Rect, app: &TuiApp) {
             ("Esc", "Cancelar"),
             ("Backspace", "Borrar"),
         ]
-    } else if area.width >= 104 {
+    } else if area.width >= 110 {
         &[
             ("Tab", "Sección"),
             ("j/k·Enter", "Editar"),
             ("s", "Iniciar/Detener"),
             ("d", "Daemon 2º plano"),
             ("m", "USB/Wi-Fi"),
+            ("c", "Lente"),
             ("r", "Refrescar"),
             ("q", "Salir"),
         ]
@@ -903,10 +953,11 @@ fn render_shortcut_bar(frame: &mut Frame, area: Rect, app: &TuiApp) {
         &[
             ("Tab", "Sec"),
             ("Enter", "Edit"),
-            ("s", "Start/Stop"),
-            ("d", "Daemon"),
+            ("s", "Run"),
+            ("d", "Bg"),
             ("m", "Modo"),
-            ("r", "Refr"),
+            ("c", "Cam"),
+            ("r", "Ref"),
             ("q", "Salir"),
         ]
     };
@@ -978,7 +1029,7 @@ mod tests {
         let tools = ToolPaths::discover_in(None);
         let mut app = TuiApp::new(paths, tools, StreamConfig::default());
         app.adb_state = AdbState::Authorized {
-            serials: vec!["PIXEL8PRO".to_string()],
+            serials: vec!["27dc5f56".to_string()],
         };
         app.v4l2_status = V4l2Status::ReadyCharDevice;
         app.daemon_status = DaemonStatus::Running {
@@ -991,9 +1042,11 @@ mod tests {
                 video_port: 4747,
                 audio_port: Some(4748),
                 video_dev: PathBuf::from("/dev/video10"),
+                camera_facing: CameraFacing::Back,
+                camera_size: "1280x720".to_string(),
                 video_ffmpeg_pid: Some(4243),
                 audio_ffmpeg_pid: Some(4244),
-                adb_serial: Some("PIXEL8PRO".to_string()),
+                adb_serial: Some("27dc5f56".to_string()),
                 audio_sink_name: Some("droidau_audio".to_string()),
                 loaded_pactl_modules: vec![12],
             }),
@@ -1002,9 +1055,8 @@ mod tests {
             uptime_secs: 125,
         };
         app.logs = vec![
-            "[2026-12-21 23:40:00Z] [INFO] Supervisor droidau activo (PID 4242)".to_string(),
-            "[2026-12-21 23:40:01Z] [INFO] ADB forward activo tcp:4747, tcp:4748".to_string(),
-            "[2026-12-21 23:40:02Z] [INFO] Stream video -> /dev/video10 (low_delay)".to_string(),
+            "[2026-12-22 12:59:00Z] [INFO] Supervisor droidau activo (PID 4242)".to_string(),
+            "[2026-12-22 12:59:01Z] [INFO] Agente scrcpy-server v5.1 desplegado en 27dc5f56".to_string(),
         ];
         app
     }
@@ -1032,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    fn tui_keybindings_tab_mode_edit_and_background_detach_work() {
+    fn tui_keybindings_tab_mode_camera_edit_and_background_detach_work() {
         let paths = RuntimePaths::from_dir(PathBuf::from("/tmp/droidau-tui-unit"));
         let tools = ToolPaths::discover_in(None);
         let mut app = TuiApp::new(paths, tools, StreamConfig::default());
@@ -1045,30 +1097,36 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.section, ActiveSection::Config);
 
-        // 'm' toggles USB <-> Wi-Fi
+        // 'm' toggles USB <-> Wi-Fi, 'c' toggles Back <-> Front camera
         assert_eq!(app.config.mode, TransportMode::Usb);
         app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
         assert_eq!(app.config.mode, TransportMode::Wifi);
 
-        // Move down to Host field and edit IP inline
+        assert_eq!(app.config.camera_facing, CameraFacing::Back);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.config.camera_facing, CameraFacing::Front);
+
+        // Move down twice (Mode -> CameraFacing -> Host) and edit IP inline
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.selected_field, ConfigField::CameraFacing);
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(app.selected_field, ConfigField::Host);
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.edit_buffer.is_some());
 
         app.edit_buffer = Some(String::new());
-        for ch in "10.0.0.88".chars() {
+        for ch in "192.168.1.191".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.edit_buffer.is_none());
-        assert_eq!(app.config.host, "10.0.0.88");
+        assert_eq!(app.config.host, "192.168.1.191");
 
         // Invalid IP is rejected with actionable error banner and preserves valid host
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         app.edit_buffer = Some("999.999.1.1".to_string());
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.config.host, "10.0.0.88");
+        assert_eq!(app.config.host, "192.168.1.191");
         assert!(app.banner.as_ref().is_some_and(|(ok, _)| !*ok));
 
         // Simulate running attached session -> 'd' detaches without stopping and exits TUI
@@ -1079,13 +1137,15 @@ mod tests {
                 pid: 7777,
                 started_at_epoch: 1,
                 mode: TransportMode::Wifi,
-                target_host: "10.0.0.88".to_string(),
+                target_host: "192.168.1.191".to_string(),
                 video_port: 4747,
                 audio_port: Some(4748),
                 video_dev: PathBuf::from("/dev/video10"),
+                camera_facing: CameraFacing::Front,
+                camera_size: "1280x720".to_string(),
                 video_ffmpeg_pid: Some(7778),
                 audio_ffmpeg_pid: None,
-                adb_serial: None,
+                adb_serial: Some("192.168.1.191:5555".to_string()),
                 audio_sink_name: None,
                 loaded_pactl_modules: vec![],
             }),
@@ -1094,56 +1154,10 @@ mod tests {
             uptime_secs: 10,
         };
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
-        assert!(!app.session_attached, "d must detach TUI ownership so stream keeps running");
+        assert!(
+            !app.session_attached,
+            "d must detach TUI ownership so stream keeps running"
+        );
         assert!(app.should_quit, "d must exit TUI cleanly after detaching");
-    }
-
-    #[test]
-    fn export_visual_snapshot_json_when_requested() -> Result<()> {
-        let Ok(out_dir) = std::env::var("DROIDAU_TUI_SNAPSHOT_DIR") else {
-            return Ok(());
-        };
-        let dir = PathBuf::from(out_dir);
-        std::fs::create_dir_all(&dir)?;
-        let app = sample_running_app();
-
-        for (name, w, h) in [("wide_140x36", 140u16, 36u16), ("narrow_80x24", 80u16, 24u16)] {
-            let backend = TestBackend::new(w, h);
-            let mut terminal = Terminal::new(backend)?;
-            terminal.draw(|f| render_ui(f, &app))?;
-            let buf = terminal.backend().buffer();
-            let mut rows_out = Vec::new();
-            for y in 0..buf.area.height {
-                let mut cells = Vec::new();
-                for x in 0..buf.area.width {
-                    let c = &buf[(x, y)];
-                    let fg = match c.fg {
-                        Color::Rgb(r, g, b) => [r, g, b],
-                        _ => [226, 232, 240],
-                    };
-                    let bg = match c.bg {
-                        Color::Rgb(r, g, b) => [r, g, b],
-                        _ => [14, 17, 23],
-                    };
-                    let bold = c.modifier.contains(Modifier::BOLD);
-                    cells.push((c.symbol().to_string(), fg, bg, bold));
-                }
-                rows_out.push(cells);
-            }
-            // Write compact TSV-like cell dump for PNG rasterizer
-            let mut dump = format!("{w} {h}\n");
-            for (y, row) in rows_out.iter().enumerate() {
-                for (x, (sym, fg, bg, bold)) in row.iter().enumerate() {
-                    let ch = sym.chars().next().unwrap_or(' ') as u32;
-                    let b = u8::from(*bold);
-                    dump.push_str(&format!(
-                        "{x}\t{y}\t{ch}\t{},{},{}\t{},{},{}\t{b}\n",
-                        fg[0], fg[1], fg[2], bg[0], bg[1], bg[2]
-                    ));
-                }
-            }
-            std::fs::write(dir.join(format!("{name}.cells")), dump)?;
-        }
-        Ok(())
     }
 }

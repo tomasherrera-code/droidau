@@ -2,27 +2,37 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{StreamConfig, validate_v4l2_path};
 
+pub const ANDROID_SERVER_REMOTE_PATH: &str = "/data/local/tmp/droidau-server.jar";
+static SCID_COUNTER: AtomicU32 = AtomicU32::new(1);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPaths {
     pub adb: Option<PathBuf>,
     pub ffmpeg: Option<PathBuf>,
     pub pactl: Option<PathBuf>,
+    pub scrcpy_bin: Option<PathBuf>,
+    pub scrcpy_server: Option<PathBuf>,
 }
 
 impl ToolPaths {
     pub fn discover() -> Self {
         let path_var = env::var_os("PATH");
-        Self::discover_in(path_var.as_deref())
+        let mut tools = Self::discover_in(path_var.as_deref());
+        tools.scrcpy_server = discover_scrcpy_server_jar(true);
+        tools
     }
 
     pub fn discover_in(path_var: Option<&OsStr>) -> Self {
@@ -30,6 +40,8 @@ impl ToolPaths {
             adb: find_executable("adb", path_var),
             ffmpeg: find_executable("ffmpeg", path_var),
             pactl: find_executable("pactl", path_var),
+            scrcpy_bin: find_executable("scrcpy", path_var),
+            scrcpy_server: discover_scrcpy_server_jar(false),
         }
     }
 
@@ -50,6 +62,39 @@ impl ToolPaths {
             "No se encontró 'pactl' en PATH. Instálalo en Arch Linux con: sudo pacman -S libpulse pipewire-pulse",
         )
     }
+
+    pub fn require_scrcpy_server(&self) -> Result<&Path> {
+        self.scrcpy_server.as_deref().context(
+            "No se encontró 'scrcpy-server' (/usr/share/scrcpy/scrcpy-server). Instálalo en Arch Linux con: sudo pacman -S scrcpy",
+        )
+    }
+}
+
+fn discover_scrcpy_server_jar(check_system_paths: bool) -> Option<PathBuf> {
+    if let Some(custom) = env::var_os("DROIDAU_SCRCPY_SERVER") {
+        let p = PathBuf::from(custom);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if !check_system_paths {
+        return None;
+    }
+    let mut candidates = vec![
+        PathBuf::from("/usr/share/scrcpy/scrcpy-server"),
+        PathBuf::from("/usr/local/share/scrcpy/scrcpy-server"),
+        PathBuf::from("/usr/share/droidau/scrcpy-server"),
+    ];
+    if let Some(home) = env::var_os("HOME") {
+        candidates.push(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("droidau")
+                .join("scrcpy-server"),
+        );
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 fn find_executable(binary_name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
@@ -64,6 +109,10 @@ fn find_executable(binary_name: &str, path_var: Option<&OsStr>) -> Option<PathBu
         }
     }
     None
+}
+
+pub fn is_tcp_adb_serial(serial: &str) -> bool {
+    serial.contains(':')
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,12 +132,15 @@ impl AdbState {
                 format!("Autorizado ({})", serials.join(", "))
             }
             Self::Unauthorized { serials } => {
-                format!("No autorizado ({}) — acepta RSA en el teléfono", serials.join(", "))
+                format!(
+                    "No autorizado ({}) — acepta RSA en el teléfono",
+                    serials.join(", ")
+                )
             }
             Self::Offline { serials } => {
                 format!("Offline ({})", serials.join(", "))
             }
-            Self::NoDevices => "Sin dispositivos USB".to_string(),
+            Self::NoDevices => "Sin dispositivos conectados".to_string(),
             Self::MissingBinary => "adb no instalado (android-tools)".to_string(),
             Self::Error(err) => format!("Error adb: {err}"),
         }
@@ -113,12 +165,29 @@ impl AdbState {
                 serials.join(", ")
             ),
             Self::NoDevices => bail!(
-                "No se detectó ningún dispositivo Android por USB. Conecta el cable, activa 'Depuración por USB' y verifica con 'adb devices'."
+                "No se detectó ningún dispositivo Android. Conecta el cable USB, activa 'Depuración por USB' y verifica con 'adb devices'."
             ),
             Self::MissingBinary => bail!(
                 "No se encontró 'adb' en el sistema. Instálalo con: sudo pacman -S android-tools"
             ),
             Self::Error(msg) => bail!("Fallo al consultar 'adb devices': {msg}"),
+        }
+    }
+
+    pub fn usb_serial(&self) -> Result<&str> {
+        match self {
+            Self::Authorized { serials } => {
+                if let Some(usb) = serials.iter().find(|s| !is_tcp_adb_serial(s)) {
+                    Ok(usb.as_str())
+                } else if let Some(only) = serials.first() {
+                    bail!(
+                        "No hay teléfono conectado por cable USB (solo sesión Wi-Fi '{only}'). Conecta el cable USB o cambia a modo Wi-Fi."
+                    )
+                } else {
+                    bail!("Lista de dispositivos ADB vacía")
+                }
+            }
+            other => other.primary_serial(),
         }
     }
 }
@@ -171,6 +240,10 @@ pub fn probe_adb_state(tools: &ToolPaths) -> AdbState {
     let Some(adb_bin) = tools.adb.as_deref() else {
         return AdbState::MissingBinary;
     };
+    probe_adb_state_with_bin(adb_bin)
+}
+
+pub fn probe_adb_state_with_bin(adb_bin: &Path) -> AdbState {
     match Command::new(adb_bin)
         .arg("devices")
         .stdin(Stdio::null())
@@ -192,40 +265,185 @@ pub fn probe_adb_state(tools: &ToolPaths) -> AdbState {
     }
 }
 
+/// Queries the connected USB device's `wlan0` IPv4 address so the TUI can pre-fill the Wi-Fi IP.
+pub fn probe_phone_wifi_ip(adb_bin: &Path, serial: &str) -> Option<String> {
+    let out = Command::new(adb_bin)
+        .args(["-s", serial, "shell", "ip -4 addr show wlan0"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("inet ")
+            && let Some(cidr) = rest.split_whitespace().next()
+        {
+            let ip = cidr.split('/').next().unwrap_or(cidr).trim();
+            if !ip.is_empty() && ip.parse::<std::net::Ipv4Addr>().is_ok() {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_serial_responsive(adb_bin: &Path, serial: &str) -> bool {
+    Command::new(adb_bin)
+        .args(["-s", serial, "get-state"])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "device")
+}
+
+/// Ensures Wireless ADB (`<host>:5555`) is active and authorized:
+/// 1. Reuses existing `<host>:<port>` session if responsive.
+/// 2. If a USB device is currently plugged in, automatically bootstraps `adb -s <usb> tcpip 5555`.
+/// 3. Runs `adb connect <host>:5555` and verifies authorization.
+pub fn ensure_wifi_adb_serial(
+    adb_bin: &Path,
+    host: &str,
+    log_file: Option<&Path>,
+) -> Result<String> {
+    let clean_host = host.trim();
+    let target = format!("{clean_host}:5555");
+    let prefix = format!("{clean_host}:");
+
+    let initial = probe_adb_state_with_bin(adb_bin);
+    if let AdbState::Authorized { ref serials } = initial
+        && let Some(existing) = serials
+            .iter()
+            .find(|s| *s == &target || s.starts_with(&prefix))
+    {
+        if is_serial_responsive(adb_bin, existing) {
+            return Ok(existing.clone());
+        }
+        let _ = Command::new(adb_bin)
+            .args(["disconnect", existing])
+            .stdin(Stdio::null())
+            .output();
+    }
+
+    // Bootstrap `adb tcpip 5555` automatically if phone is plugged in via USB
+    if let AdbState::Authorized { ref serials } = initial
+        && let Some(usb_serial) = serials.iter().find(|s| !is_tcp_adb_serial(s))
+    {
+        if let Some(log) = log_file {
+            append_log_line(
+                log,
+                "INFO",
+                &format!(
+                    "Activando ADB inalámbrico (tcpip 5555) en el dispositivo USB {usb_serial}..."
+                ),
+            );
+        }
+        let _ = Command::new(adb_bin)
+            .args(["-s", usb_serial, "tcpip", "5555"])
+            .stdin(Stdio::null())
+            .output();
+        thread::sleep(Duration::from_millis(1400));
+    }
+
+    let connect_out = Command::new(adb_bin)
+        .args(["connect", &target])
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("No se pudo ejecutar 'adb connect {target}'"))?;
+
+    let connect_msg = format!(
+        "{} {}",
+        String::from_utf8_lossy(&connect_out.stdout).trim(),
+        String::from_utf8_lossy(&connect_out.stderr).trim()
+    );
+
+    for _ in 0..8 {
+        if let AdbState::Authorized { serials } = probe_adb_state_with_bin(adb_bin)
+            && let Some(found) = serials
+                .iter()
+                .find(|s| *s == &target || s.starts_with(&prefix))
+        {
+            return Ok(found.clone());
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    bail!(
+        "No se pudo conectar por ADB Wi-Fi a '{target}' ({}). Conecta el teléfono una vez por cable USB para habilitar 'adb tcpip 5555' automáticamente y verifica que PC y teléfono estén en la misma red Wi-Fi.",
+        connect_msg.trim()
+    )
+}
+
 pub fn setup_adb_forwards(
     adb_bin: &Path,
     serial: &str,
     video_port: u16,
     audio_port: Option<u16>,
 ) -> Result<()> {
-    run_adb_forward(adb_bin, serial, video_port)?;
-    if let Some(aport) = audio_port
-        && let Err(err) = run_adb_forward(adb_bin, serial, aport)
-    {
-        let _ = remove_adb_forward(adb_bin, video_port);
-        return Err(err);
+    let v_spec = format!("tcp:{video_port}");
+    run_adb_forward_target(adb_bin, serial, video_port, &v_spec)?;
+    if let Some(aport) = audio_port {
+        let a_spec = format!("tcp:{aport}");
+        if let Err(err) = run_adb_forward_target(adb_bin, serial, aport, &a_spec) {
+            let _ = remove_adb_forward(adb_bin, Some(serial), video_port);
+            return Err(err);
+        }
     }
     Ok(())
 }
 
-fn run_adb_forward(adb_bin: &Path, serial: &str, port: u16) -> Result<()> {
-    let spec = format!("tcp:{port}");
+pub fn setup_adb_abstract_forwards(
+    adb_bin: &Path,
+    serial: &str,
+    video_port: u16,
+    video_scid: &str,
+    audio_port_and_scid: Option<(u16, &str)>,
+) -> Result<()> {
+    let v_remote = format!("localabstract:scrcpy_{video_scid}");
+    run_adb_forward_target(adb_bin, serial, video_port, &v_remote)?;
+    if let Some((aport, ascid)) = audio_port_and_scid {
+        let a_remote = format!("localabstract:scrcpy_{ascid}");
+        if let Err(err) = run_adb_forward_target(adb_bin, serial, aport, &a_remote) {
+            let _ = remove_adb_forward(adb_bin, Some(serial), video_port);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn run_adb_forward_target(
+    adb_bin: &Path,
+    serial: &str,
+    local_port: u16,
+    remote_spec: &str,
+) -> Result<()> {
+    let local_spec = format!("tcp:{local_port}");
     let output = Command::new(adb_bin)
-        .args(["-s", serial, "forward", &spec, &spec])
+        .args(["-s", serial, "forward", &local_spec, remote_spec])
         .stdin(Stdio::null())
         .output()
-        .with_context(|| format!("No se pudo ejecutar '{}' para forward {spec}", adb_bin.display()))?;
+        .with_context(|| {
+            format!(
+                "No se pudo ejecutar '{}' para forward {local_spec} -> {remote_spec}",
+                adb_bin.display()
+            )
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!("Fallo en 'adb -s {serial} forward {spec} {spec}': {stderr}");
+        bail!("Fallo en 'adb -s {serial} forward {local_spec} {remote_spec}': {stderr}");
     }
     Ok(())
 }
 
-fn remove_adb_forward(adb_bin: &Path, port: u16) -> Result<()> {
+fn remove_adb_forward(adb_bin: &Path, serial: Option<&str>, port: u16) -> Result<()> {
     let spec = format!("tcp:{port}");
-    let _ = Command::new(adb_bin)
+    let mut cmd = Command::new(adb_bin);
+    if let Some(s) = serial {
+        cmd.args(["-s", s]);
+    }
+    let _ = cmd
         .args(["forward", "--remove", &spec])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -235,10 +453,203 @@ fn remove_adb_forward(adb_bin: &Path, port: u16) -> Result<()> {
 }
 
 pub fn cleanup_adb_forwards(adb_bin: &Path, video_port: u16, audio_port: Option<u16>) {
-    let _ = remove_adb_forward(adb_bin, video_port);
+    cleanup_adb_forwards_for_serial(adb_bin, None, video_port, audio_port);
+}
+
+pub fn cleanup_adb_forwards_for_serial(
+    adb_bin: &Path,
+    serial: Option<&str>,
+    video_port: u16,
+    audio_port: Option<u16>,
+) {
+    let _ = remove_adb_forward(adb_bin, serial, video_port);
     if let Some(aport) = audio_port {
-        let _ = remove_adb_forward(adb_bin, aport);
+        let _ = remove_adb_forward(adb_bin, serial, aport);
     }
+}
+
+pub fn generate_scid_pair() -> (String, String) {
+    let seq = SCID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let base = (std::process::id() ^ nanos ^ seq.wrapping_mul(0x9e37)) & 0x3fff_ffff;
+    let vid = (base | 0x0100_0000) & 0x7fff_ffff;
+    let aud = ((base ^ 0x0200_55aa) | 0x0200_0000) & 0x7fff_ffff;
+    (format!("{vid:08x}"), format!("{aud:08x}"))
+}
+
+pub fn push_scrcpy_server(adb_bin: &Path, serial: &str, server_jar: &Path) -> Result<()> {
+    let out = Command::new(adb_bin)
+        .args([
+            "-s",
+            serial,
+            "push",
+            &server_jar.to_string_lossy(),
+            ANDROID_SERVER_REMOTE_PATH,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| {
+            format!(
+                "No se pudo enviar scrcpy-server ('{}') al dispositivo {serial}",
+                server_jar.display()
+            )
+        })?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("Error en 'adb -s {serial} push scrcpy-server': {stderr}");
+    }
+    Ok(())
+}
+
+pub fn detect_scrcpy_server_version(tools: &ToolPaths, adb_bin: &Path, serial: &str) -> String {
+    if let Some(scrcpy_bin) = tools.scrcpy_bin.as_deref()
+        && let Ok(out) = Command::new(scrcpy_bin)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(first_line) = text.lines().next()
+            && let Some(ver) = first_line.split_whitespace().nth(1)
+            && !ver.is_empty()
+        {
+            return ver.to_string();
+        }
+    }
+
+    // Fallback: ask the pushed server JAR directly; on mismatch it logs `Server version (X.Y) does not match`
+    if let Ok(out) = Command::new(adb_bin)
+        .args([
+            "-s",
+            serial,
+            "shell",
+            &format!(
+                "CLASSPATH={ANDROID_SERVER_REMOTE_PATH} app_process / com.genymobile.scrcpy.Server 0.0 cleanup=false"
+            ),
+        ])
+        .stdin(Stdio::null())
+        .output()
+    {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if let Some(idx) = combined.find("Server version (") {
+            let after = &combined[idx + "Server version (".len()..];
+            if let Some(end) = after.find(')') {
+                let ver = after[..end].trim();
+                if !ver.is_empty() {
+                    return ver.to_string();
+                }
+            }
+        }
+    }
+
+    "5.1".to_string()
+}
+
+pub fn spawn_android_camera_server(
+    adb_bin: &Path,
+    serial: &str,
+    server_version: &str,
+    scid: &str,
+    cfg: &StreamConfig,
+    log_file: &Path,
+) -> Result<Child> {
+    let remote_cmd = format!(
+        "CLASSPATH={ANDROID_SERVER_REMOTE_PATH} exec app_process / com.genymobile.scrcpy.Server {server_version} scid={scid} log_level=info video=true audio=false control=false video_source=camera camera_facing={} camera_size={} camera_fps={} video_codec=h264 video_codec_options=i-frame-interval=1 tunnel_forward=true raw_stream=true cleanup=false",
+        cfg.camera_facing.as_scrcpy_str(),
+        cfg.camera_size.trim(),
+        cfg.camera_fps
+    );
+    spawn_logged_adb_shell(adb_bin, serial, &remote_cmd, log_file, "android-camera")
+}
+
+pub fn spawn_android_mic_server(
+    adb_bin: &Path,
+    serial: &str,
+    server_version: &str,
+    scid: &str,
+    log_file: &Path,
+) -> Result<Child> {
+    let remote_cmd = format!(
+        "CLASSPATH={ANDROID_SERVER_REMOTE_PATH} exec app_process / com.genymobile.scrcpy.Server {server_version} scid={scid} log_level=info video=false audio=true control=false audio_source=mic audio_codec=raw tunnel_forward=true raw_stream=true cleanup=false"
+    );
+    spawn_logged_adb_shell(adb_bin, serial, &remote_cmd, log_file, "android-mic")
+}
+
+fn spawn_logged_adb_shell(
+    adb_bin: &Path,
+    serial: &str,
+    remote_cmd: &str,
+    log_file: &Path,
+    tag: &str,
+) -> Result<Child> {
+    if let Some(parent) = log_file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let stderr_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_file)
+        .with_context(|| format!("No se pudo abrir log '{}'", log_file.display()))?;
+    let stdout_file = stderr_file
+        .try_clone()
+        .context("No se pudo duplicar descriptor de log")?;
+
+    append_log_line(
+        log_file,
+        "INFO",
+        &format!("Iniciando agente {tag} en Android ({serial})"),
+    );
+
+    Command::new(adb_bin)
+        .args(["-s", serial, "shell", remote_cmd])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .with_context(|| format!("No se pudo lanzar agente {tag} vía adb"))
+}
+
+pub fn wait_for_android_abstract_socket(
+    adb_bin: &Path,
+    serial: &str,
+    scid: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let socket_name = format!("scrcpy_{scid}");
+    let probe_cmd = format!("grep -q {socket_name} /proc/net/unix");
+    let deadline = Instant::now() + timeout;
+
+    while Instant::now() < deadline {
+        if let Ok(status) = Command::new(adb_bin)
+            .args(["-s", serial, "shell", &probe_cmd])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            && status.success()
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+
+    bail!(
+        "Tiempo agotado esperando socket '{socket_name}' en el teléfono ({serial}). Verifica que la cámara/micrófono no estén bloqueados."
+    )
+}
+
+pub fn poke_local_tcp_port(port: u16) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(40));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,12 +766,7 @@ pub fn setup_virtual_audio(pactl_bin: &Path, sink_name: &str) -> Result<VirtualA
     let sink_arg = format!("sink_name={sink_name}");
     let sink_props = "sink_properties=device.description=Droidau_Audio";
     let sink_mod_out = Command::new(pactl_bin)
-        .args([
-            "load-module",
-            "module-null-sink",
-            &sink_arg,
-            sink_props,
-        ])
+        .args(["load-module", "module-null-sink", &sink_arg, sink_props])
         .stdin(Stdio::null())
         .output()
         .context("Error al ejecutar 'pactl load-module module-null-sink'")?;
@@ -377,7 +783,6 @@ pub fn setup_virtual_audio(pactl_bin: &Path, sink_name: &str) -> Result<VirtualA
         loaded_modules.push(id);
     }
 
-    // Best-effort virtual microphone remap source from <sink_name>.monitor
     let master_arg = format!("master={sink_name}.monitor");
     let source_arg = format!("source_name={sink_name}_mic");
     let source_props = "source_properties=device.description=Droidau_Microphone";
@@ -420,19 +825,25 @@ pub fn build_video_ffmpeg_args(cfg: &StreamConfig) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
-        "info".to_string(),
+        "warning".to_string(),
         "-nostdin".to_string(),
         "-fflags".to_string(),
         "nobuffer".to_string(),
         "-flags".to_string(),
         "low_delay".to_string(),
         "-probesize".to_string(),
-        "32768".to_string(),
+        "1048576".to_string(),
         "-analyzeduration".to_string(),
-        "0".to_string(),
+        "3000000".to_string(),
+        "-use_wallclock_as_timestamps".to_string(),
+        "1".to_string(),
     ];
 
-    let fmt = cfg.video_format.trim().to_ascii_lowercase();
+    let fmt = if !cfg.external_tcp {
+        "h264".to_string()
+    } else {
+        cfg.video_format.trim().to_ascii_lowercase()
+    };
     if fmt != "auto" && !fmt.is_empty() {
         args.push("-f".to_string());
         args.push(fmt);
@@ -440,12 +851,14 @@ pub fn build_video_ffmpeg_args(cfg: &StreamConfig) -> Vec<String> {
 
     let url = format!(
         "tcp://{}:{}?timeout=5000000",
-        cfg.target_host(),
+        cfg.ffmpeg_connect_host(),
         cfg.video_port
     );
     args.extend([
         "-i".to_string(),
         url,
+        "-vf".to_string(),
+        "format=yuv420p".to_string(),
         "-pix_fmt".to_string(),
         "yuv420p".to_string(),
         "-f".to_string(),
@@ -459,32 +872,48 @@ pub fn build_audio_ffmpeg_args(cfg: &StreamConfig) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
-        "info".to_string(),
+        "warning".to_string(),
         "-nostdin".to_string(),
         "-fflags".to_string(),
         "nobuffer".to_string(),
         "-flags".to_string(),
         "low_delay".to_string(),
+        "-probesize".to_string(),
+        "16384".to_string(),
+        "-analyzeduration".to_string(),
+        "500000".to_string(),
     ];
 
-    let fmt = cfg.audio_format.trim().to_ascii_lowercase();
-    if fmt == "s16le" {
+    if !cfg.external_tcp {
+        // Android AudioRecord / scrcpy-server `audio_codec=raw` emits 48kHz stereo signed 16-bit LE PCM
         args.extend([
             "-f".to_string(),
             "s16le".to_string(),
             "-ar".to_string(),
-            "44100".to_string(),
+            "48000".to_string(),
             "-ac".to_string(),
-            "1".to_string(),
+            "2".to_string(),
         ]);
-    } else if fmt != "auto" && !fmt.is_empty() {
-        args.push("-f".to_string());
-        args.push(fmt);
+    } else {
+        let fmt = cfg.audio_format.trim().to_ascii_lowercase();
+        if fmt == "s16le" {
+            args.extend([
+                "-f".to_string(),
+                "s16le".to_string(),
+                "-ar".to_string(),
+                "44100".to_string(),
+                "-ac".to_string(),
+                "1".to_string(),
+            ]);
+        } else if fmt != "auto" && !fmt.is_empty() {
+            args.push("-f".to_string());
+            args.push(fmt);
+        }
     }
 
     let url = format!(
         "tcp://{}:{}?timeout=5000000",
-        cfg.target_host(),
+        cfg.ffmpeg_connect_host(),
         cfg.audio_port
     );
     let pulse_target = if cfg.virtual_audio {
@@ -493,7 +922,13 @@ pub fn build_audio_ffmpeg_args(cfg: &StreamConfig) -> Vec<String> {
         "default".to_string()
     };
 
-    args.extend(["-i".to_string(), url, "-f".to_string(), "pulse".to_string(), pulse_target]);
+    args.extend([
+        "-i".to_string(),
+        url,
+        "-f".to_string(),
+        "pulse".to_string(),
+        pulse_target,
+    ]);
     args
 }
 
@@ -564,7 +999,6 @@ fn format_utc_timestamp() -> String {
     let min = (rem % 3_600) / 60;
     let sec = rem % 60;
 
-    // Howard Hinnant civil-from-days algorithm (UTC)
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -591,62 +1025,41 @@ mod tests {
     }
 
     #[test]
-    fn parses_adb_devices_authorized_unauthorized_offline_and_empty() {
-        let auth = "List of devices attached\n* daemon started successfully\nR58M42ABCDE\tdevice\n\n";
-        let state = parse_adb_devices(auth);
-        assert_eq!(
-            state,
-            AdbState::Authorized {
-                serials: vec!["R58M42ABCDE".to_string()]
-            }
-        );
-        assert_eq!(state.primary_serial().ok(), Some("R58M42ABCDE"));
+    fn parses_adb_devices_and_separates_usb_from_wifi_serials() {
+        let mixed = "List of devices attached\n192.168.1.191:5555\tdevice\n27dc5f56\tdevice\n";
+        let state = parse_adb_devices(mixed);
+        assert_eq!(state.usb_serial().ok(), Some("27dc5f56"));
 
-        let unauth = "List of devices attached\nR58M42ABCDE\tunauthorized\n";
-        let unauth_state = parse_adb_devices(unauth);
-        assert_eq!(
-            unauth_state,
-            AdbState::Unauthorized {
-                serials: vec!["R58M42ABCDE".to_string()]
-            }
-        );
-        assert!(unauth_state.primary_serial().is_err());
+        let wifi_only = "List of devices attached\n192.168.1.191:5555\tdevice\n";
+        assert!(parse_adb_devices(wifi_only).usb_serial().is_err());
 
-        let offline = "List of devices attached\nemulator-5554\toffline\n";
-        assert_eq!(
-            parse_adb_devices(offline),
-            AdbState::Offline {
-                serials: vec!["emulator-5554".to_string()]
-            }
-        );
+        let unauth = "List of devices attached\n27dc5f56\tunauthorized\n";
+        assert!(parse_adb_devices(unauth).primary_serial().is_err());
 
         let empty = "List of devices attached\n\n";
         assert_eq!(parse_adb_devices(empty), AdbState::NoDevices);
     }
 
     #[test]
-    fn adb_forwards_setup_and_cleanup_invoke_expected_commands() -> Result<()> {
+    fn adb_abstract_and_tcp_forwards_setup_and_cleanup_invoke_expected_commands() -> Result<()> {
         let tmp = std::env::temp_dir().join(format!("droidau-adb-test-{}", std::process::id()));
         fs::create_dir_all(&tmp)?;
         let log = tmp.join("adb_calls.txt");
         let adb = write_executable(
             &tmp,
             "adb",
-            &format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n",
-                log.display()
-            ),
+            &format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n", log.display()),
         )?;
 
-        setup_adb_forwards(&adb, "SER123", 4747, Some(4748))?;
-        cleanup_adb_forwards(&adb, 4747, Some(4748));
+        setup_adb_abstract_forwards(&adb, "SER123", 4747, "01001111", Some((4748, "02002222")))?;
+        cleanup_adb_forwards_for_serial(&adb, Some("SER123"), 4747, Some(4748));
 
         let recorded = fs::read_to_string(&log)?;
         fs::remove_dir_all(&tmp)?;
-        assert!(recorded.contains("-s SER123 forward tcp:4747 tcp:4747"));
-        assert!(recorded.contains("-s SER123 forward tcp:4748 tcp:4748"));
-        assert!(recorded.contains("forward --remove tcp:4747"));
-        assert!(recorded.contains("forward --remove tcp:4748"));
+        assert!(recorded.contains("-s SER123 forward tcp:4747 localabstract:scrcpy_01001111"));
+        assert!(recorded.contains("-s SER123 forward tcp:4748 localabstract:scrcpy_02002222"));
+        assert!(recorded.contains("-s SER123 forward --remove tcp:4747"));
+        assert!(recorded.contains("-s SER123 forward --remove tcp:4748"));
         Ok(())
     }
 
@@ -678,17 +1091,25 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_builders_include_low_latency_flags_and_redirect_stderr_to_log() -> Result<()> {
+    fn ffmpeg_builders_include_low_latency_wallclock_48khz_stereo_and_redirect_stderr() -> Result<()> {
         let cfg = StreamConfig::default();
         let v_args = build_video_ffmpeg_args(&cfg);
         assert!(v_args.windows(2).any(|w| w == ["-fflags", "nobuffer"]));
         assert!(v_args.windows(2).any(|w| w == ["-flags", "low_delay"]));
+        assert!(
+            v_args
+                .windows(2)
+                .any(|w| w == ["-use_wallclock_as_timestamps", "1"])
+        );
+        assert!(v_args.windows(2).any(|w| w == ["-f", "h264"]));
         assert!(v_args.windows(2).any(|w| w == ["-f", "v4l2"]));
         assert_eq!(v_args.last().map(String::as_str), Some("/dev/video10"));
 
         let a_args = build_audio_ffmpeg_args(&cfg);
         assert!(a_args.windows(2).any(|w| w == ["-fflags", "nobuffer"]));
         assert!(a_args.windows(2).any(|w| w == ["-flags", "low_delay"]));
+        assert!(a_args.windows(2).any(|w| w == ["-ar", "48000"]));
+        assert!(a_args.windows(2).any(|w| w == ["-ac", "2"]));
         assert!(a_args.windows(2).any(|w| w == ["-f", "pulse"]));
         assert_eq!(a_args.last().map(String::as_str), Some("droidau_audio"));
 

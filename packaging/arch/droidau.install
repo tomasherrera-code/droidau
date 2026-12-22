@@ -1,16 +1,15 @@
 post_install() {
   cat <<'EOF'
 ==> droidau se instaló correctamente en /usr/bin/droidau.
+    - Configuración de arranque instalada en /usr/lib/modules-load.d/droidau.conf
+      y /usr/lib/modprobe.d/droidau.conf (/dev/video10 "Droidau Camera").
 
-1) Si el módulo v4l2loopback no está cargado todavía, actívalo con:
+1) Si no reiniciaste todavía y /dev/video10 aún no existe en esta sesión, actívalo ahora con:
      sudo modprobe v4l2loopback video_nr=10 card_label="Droidau Camera" exclusive_caps=1
 
-   (Opcional) Para cargarlo automáticamente al arrancar Arch Linux:
-     echo "v4l2loopback" | sudo tee /etc/modules-load.d/droidau.conf
-     echo 'options v4l2loopback video_nr=10 card_label="Droidau Camera" exclusive_caps=1' | sudo tee /etc/modprobe.d/droidau.conf
-
-2) Ejecuta la interfaz TUI interactiva con:
+2) Conecta tu teléfono Android con Depuración por USB activada y abre la TUI:
      droidau
+   (No necesitas instalar ninguna APK en el teléfono).
 
 3) (Opcional) Para habilitar el servicio en segundo plano con systemd --user:
      systemctl --user daemon-reload
@@ -24,7 +23,7 @@ post_upgrade() {
 
 post_remove() {
   cat <<'EOF'
-==> droidau fue desinstalado del sistema.
+==> droidau fue desinstalado limpiamente del sistema.
 
 - Si tenías habilitado el servicio de usuario, desactívalo en tu sesión con:
     systemctl --user disable --now droidau.service

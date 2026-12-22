@@ -1,6 +1,6 @@
 [package]
 name = "droidau"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["Armando"]
 description = "Modern TUI and CLI Linux receiver/bridge for Android camera (v4l2loopback) and audio (PipeWire/PulseAudio) over USB (ADB) or Wi-Fi"
