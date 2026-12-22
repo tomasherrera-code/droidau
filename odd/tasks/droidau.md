@@ -1,5 +1,5 @@
 Objective: Build `droidau`, a Rust CLI + modern TUI receiver/bridge for streaming Android camera (`v4l2loopback`) and audio (PipeWire/PulseAudio) to Arch Linux via USB (`adb`) or Wi-Fi, with background daemon supervision and native Arch Linux `PKGBUILD` packaging.
-Branch: feat/droidau | Delivery strategy: ask-on-risk (forecast ~1,800 authored lines across 5 work-unit slices; slice boundary >400 lines recorded)
+Branch: feat/droidau | Delivery strategy: ask-on-risk (running count: 736 authored lines; Slice 1: `29f44e9` T1)
 Test runner: cargo test && cargo clippy --all-targets -- -D warnings && cargo build --release
 
 ## Specs
@@ -25,8 +25,8 @@ Test runner: cargo test && cargo clippy --all-targets -- -D warnings && cargo bu
 
 ## Tasks
 
-- **T1** (`S2`, `S4`, `S12`, `S13`, `S17`, `S18`) | route: parent-inline | status: in_progress | commit: pending — Initialize crate `Cargo.toml`, `src/config.rs` (validation, TOML config, `$XDG_RUNTIME_DIR/droidau/` with `/tmp/droidau-<uid>/` fallback), and `src/cli.rs` (`clap` parser for `tui`, `start`, `stop`, `status`, `logs`) with unit tests.
-- **T2** (`S1`, `S2`, `S3`, `S4`, `S5`, `S17`, `S18`) | route: parent-inline | status: pending | commit: pending — Implement `src/backend.rs` (`adb devices` check & `adb forward` setup/cleanup, `v4l2loopback` node check, `pactl` `droidau_audio` virtual sink/source lifecycle, `ffmpeg` low-latency video/audio builders capturing `stderr` to log) with mock-backed unit tests.
+- **T1** (`S2`, `S4`, `S12`, `S13`, `S17`, `S18`) | route: parent-inline | status: done | commit: `29f44e9` (RED/GREEN 6/6 tests) — Initialize crate `Cargo.toml`, `src/config.rs` (validation, TOML config, `$XDG_RUNTIME_DIR/droidau/` with `/tmp/droidau-<uid>/` fallback), and `src/cli.rs` (`clap` parser for `tui`, `start`, `stop`, `status`, `logs`) with unit tests.
+- **T2** (`S1`, `S2`, `S3`, `S4`, `S5`, `S17`, `S18`) | route: parent-inline | status: in_progress | commit: pending — Implement `src/backend.rs` (`adb devices` check & `adb forward` setup/cleanup, `v4l2loopback` node check, `pactl` `droidau_audio` virtual sink/source lifecycle, `ffmpeg` low-latency video/audio builders capturing `stderr` to log) with mock-backed unit tests.
 - **T3** (`S5`, `S12`, `S13`, `S14`, `S17`, `S18`) | route: parent-inline (Risk: item 4 — concurrency/signals) | status: pending | commit: pending — Implement `src/daemon.rs` and `src/main.rs` CLI lifecycle (`start --daemon`, `setsid` supervisor, `/proc/<pid>` alive & orphan PID detection, `SIGTERM`/`SIGINT` clean child teardown, `stop`, `status`, `logs`) with integration tests.
 - **T4** (`S6`, `S7`, `S8`, `S9`, `S10`, `S11`, `S17`, `S18`) | route: parent-inline | status: pending | commit: pending — Implement `src/tui.rs` (`ratatui` + `crossterm`, `Drop` guard + `panic` hook TTY restore, rounded dark theme, USB/Wi-Fi editable fields, live status `Corriendo / Detenido`, live log tail, `Tab`/`s`/`d`/`m`/`r`/`q`, seamless `d` background detach) with render tests.
 - **T5** (`S15`, `S16`, `S18`) | route: parent-inline (Risk: item 5 — Arch Linux PKGBUILD & systemd unit) | status: pending | commit: pending — Add `LICENSE`, `packaging/arch/PKGBUILD`, `packaging/arch/droidau.install`, `packaging/arch/droidau.service`, and `README.md`; verify `cargo check`, `cargo clippy`, `cargo test`, `cargo build --release`, and `makepkg` build.
@@ -80,3 +80,4 @@ Test runner: cargo test && cargo clippy --all-targets -- -D warnings && cargo bu
   - Ejecutar `cargo check`, `cargo clippy` y `cargo build --release` sin errores ni warnings críticos.
   - Documentar explícitamente en el `README.md` que `droidau` es el **receptor/puente en Linux** y qué protocolo/formato espera recibir desde el teléfono Android (por ejemplo, stream MJPEG/H264 por TCP para video y PCM/Opus por TCP para audio).
 - **L2** (2026-12-21): Environment & routing note: `gentle-ai-explore` unavailable (`models/gemini-4-argon` HTTP 404); `gentle-ai` CLI not installed (`Receipt-driven development: unknown`). Toolchain verified: `rustc 1.100.1`, `cargo 1.100.1`, `ffmpeg`, `pactl`, `makepkg`, `git` installed (`adb` absent on host, tested via mock PATH binaries and actionable missing-binary errors). Dependent Rust crate modules execute inline on feature branch `feat/droidau` in `/home/armando/Projects/droidau`.
+- **L3** (2026-12-21): T1 completed (`29f44e9`, RED 0/6 -> GREEN 6/6 `cargo test`). Slice boundary 1 recorded at `29f44e9` (736 authored lines). Starting T2 (`src/backend.rs`).
