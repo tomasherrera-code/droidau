@@ -1,0 +1,82 @@
+Objective: Build `droidau`, a Rust CLI + modern TUI receiver/bridge for streaming Android camera (`v4l2loopback`) and audio (PipeWire/PulseAudio) to Arch Linux via USB (`adb`) or Wi-Fi, with background daemon supervision and native Arch Linux `PKGBUILD` packaging.
+Branch: feat/droidau | Delivery strategy: ask-on-risk (forecast ~1,800 authored lines across 5 work-unit slices; slice boundary >400 lines recorded)
+Test runner: cargo test && cargo clippy --all-targets -- -D warnings && cargo build --release
+
+## Specs
+
+- **S1**: "`droidau` debe ser un binario CLI + TUI que **orqueste herramientas reales de Linux** (no reimplementar codecs ni ADB desde cero)"
+- **S2**: "**Cámara virtual:** `v4l2loopback` (`/dev/video*`, idealmente configurable, por defecto `/dev/video10`)."
+- **S3**: "**Audio virtual:** PipeWire/PulseAudio vía `pipewire-pulse` o `pactl` (creando opcionalmente un *null-sink* / fuente virtual dedicada `droidau_audio` para no mezclar con `default`)."
+- **S4**: "**Transporte:** Modo **USB**: gestionar `adb devices`, validar que haya dispositivo autorizado y configurar `adb forward tcp:<puerto> tcp:<puerto>` (y limpiar forwards al detener). Modo **Wi-Fi**: conectar a `<host>:<video_port>` y `<host>:<audio_port>` validando formato de IP/puerto."
+- **S5**: "**Streaming:** lanzar y supervisar subprocesos `ffmpeg` (video y audio) con `-fflags nobuffer -flags low_delay`, capturando `stderr` en logs en lugar de ensuciar la TUI."
+- **S6**: "Si se ejecuta `droidau` sin subcomandos (o `droidau tui`), abrir una interfaz TUI moderna con bordes redondeados, colores oscuros sobrios y barra inferior de atajos"
+- **S7**: "Selector de modo: **USB (ADB)** o **Wi-Fi** (con campo editable para IP del teléfono, puertos de video/audio y ruta `/dev/video*`)."
+- **S8**: "Panel de estado en vivo: estado del daemon (`Corriendo / Detenido`), PID, estado de `adb`, existencia del dispositivo `v4l2loopback`, estado de `ffmpeg` (video/audio) y tiempo activo."
+- **S9**: "Panel de logs en vivo leyendo las últimas líneas del archivo de log (`~/.local/state/droidau/droidau.log` o `$XDG_RUNTIME_DIR/droidau/droidau.log`)."
+- **S10**: "Controles por teclado: `Tab` cambiar sección, `s` iniciar/detener, `d` mandar a segundo plano (daemon) sin cortar el stream al salir de la TUI, `m` alternar USB/Wi-Fi, `r` refrescar estado y `q` salir."
+- **S11**: "Restaurar SIEMPRE la terminal (raw mode / alternate screen) mediante un `Drop` guard y un `panic` hook para no dejar el TTY roto si ocurre un error."
+- **S12**: "Implementar subcomandos con `clap`: `droidau tui` (acción por defecto si no hay argumentos). `droidau start --mode <usb|wifi> [--host <IP>] [--video-port 4747] [--audio-port 4748] [--video-dev /dev/video10] [--daemon]` `droidau stop` (terminar de forma limpia el proceso principal y los hijos `ffmpeg`, limpiar `adb forward` y el archivo PID). `droidau status` (verificar si el PID realmente sigue vivo en `/proc/<pid>` y detectar PIDs huérfanos). `droidau logs` (mostrar las últimas líneas del log)."
+- **S13**: "Usar `$XDG_RUNTIME_DIR/droidau/` (con fallback a `/tmp/droidau-<uid>/`) para `droidau.pid` y `droidau.log`."
+- **S14**: "Manejar señales (`SIGTERM`, `SIGINT`) para no dejar procesos `ffmpeg` zombis ni huérfanos."
+- **S15**: "Incluye un directorio `packaging/arch/` con: `PKGBUILD` listo para `makepkg -si` que compile el binario con `cargo build --release --locked` (o `--release`), declare correctamente `depends` (`ffmpeg`, `android-tools`, `v4l2loopback-dkms`, `pipewire-pulse` o `libpulse`) y `makedepends` (`rust`, `cargo`), e instale: El binario en `/usr/bin/droidau`. Una unidad opcional `systemd --user` en `/usr/lib/systemd/user/droidau.service`. Un archivo de licencia en `/usr/share/licenses/droidau/`. `droidau.install` (opcional) con mensajes `post_install` / `post_remove` claros indicando cómo cargar `v4l2loopback` si no está activo y cómo habilitar/deshabilitar el servicio de usuario. De forma que desinstalarlo sea literalmente: `sudo pacman -Rns droidau` (sin dejar binarios sueltos en `/usr/local/bin` ni archivos huérfanos)."
+- **S16**: "Incluye también en el `README.md` los comandos exactos para compilar, instalar con `makepkg -si`, probar y desinstalar con `sudo pacman -Rns droidau`." / "Documentar explícitamente en el `README.md` que `droidau` es el **receptor/puente en Linux** y qué protocolo/formato espera recibir desde el teléfono Android (por ejemplo, stream MJPEG/H264 por TCP para video y PCM/Opus por TCP para audio)."
+- **S17**: "Organizar en módulos claros: `src/main.rs`, `src/cli.rs`, `src/config.rs`, `src/backend.rs` (adb, ffmpeg, v4l2, pipewire), `src/daemon.rs`, `src/tui.rs`. Verificar que todas las dependencias en `Cargo.toml` sean versiones vigentes y compatibles (`ratatui`, `crossterm`, `clap`, `anyhow`, `serde`, `toml`, `nix` o `ctrlc` para señales). No usar imports obsoletos de `tui-rs`."
+- **S18**: "No usar `.unwrap()` en rutas de entrada de usuario, procesos externos ni archivos. Validar que `ffmpeg`, `adb` y `/dev/video*` existan y mostrar errores claros y accionables tanto en CLI como en la TUI. Ejecutar `cargo check`, `cargo clippy` y `cargo build --release` sin errores ni warnings críticos."
+
+## Tasks
+
+- **T1** (`S2`, `S4`, `S12`, `S13`, `S17`, `S18`) | route: parent-inline | status: in_progress | commit: pending — Initialize crate `Cargo.toml`, `src/config.rs` (validation, TOML config, `$XDG_RUNTIME_DIR/droidau/` with `/tmp/droidau-<uid>/` fallback), and `src/cli.rs` (`clap` parser for `tui`, `start`, `stop`, `status`, `logs`) with unit tests.
+- **T2** (`S1`, `S2`, `S3`, `S4`, `S5`, `S17`, `S18`) | route: parent-inline | status: pending | commit: pending — Implement `src/backend.rs` (`adb devices` check & `adb forward` setup/cleanup, `v4l2loopback` node check, `pactl` `droidau_audio` virtual sink/source lifecycle, `ffmpeg` low-latency video/audio builders capturing `stderr` to log) with mock-backed unit tests.
+- **T3** (`S5`, `S12`, `S13`, `S14`, `S17`, `S18`) | route: parent-inline (Risk: item 4 — concurrency/signals) | status: pending | commit: pending — Implement `src/daemon.rs` and `src/main.rs` CLI lifecycle (`start --daemon`, `setsid` supervisor, `/proc/<pid>` alive & orphan PID detection, `SIGTERM`/`SIGINT` clean child teardown, `stop`, `status`, `logs`) with integration tests.
+- **T4** (`S6`, `S7`, `S8`, `S9`, `S10`, `S11`, `S17`, `S18`) | route: parent-inline | status: pending | commit: pending — Implement `src/tui.rs` (`ratatui` + `crossterm`, `Drop` guard + `panic` hook TTY restore, rounded dark theme, USB/Wi-Fi editable fields, live status `Corriendo / Detenido`, live log tail, `Tab`/`s`/`d`/`m`/`r`/`q`, seamless `d` background detach) with render tests.
+- **T5** (`S15`, `S16`, `S18`) | route: parent-inline (Risk: item 5 — Arch Linux PKGBUILD & systemd unit) | status: pending | commit: pending — Add `LICENSE`, `packaging/arch/PKGBUILD`, `packaging/arch/droidau.install`, `packaging/arch/droidau.service`, and `README.md`; verify `cargo check`, `cargo clippy`, `cargo test`, `cargo build --release`, and `makepkg` build.
+
+## Log
+
+- **L1** (2026-12-21): Original user request verbatim:
+  Construye `droidau`, una herramienta en Rust con interfaz TUI moderna para retransmitir cámara y audio desde un teléfono Android hacia Linux (Arch Linux) vía cable USB (`adb`) o Wi-Fi, con soporte para correr en segundo plano (daemon) y empaquetado nativo para Arch Linux (`PKGBUILD`) para instalarla y desinstalarla limpiamente con `pacman`.
+
+  ### 1. Arquitectura y dependencias del sistema
+  - `droidau` debe ser un binario CLI + TUI que **orqueste herramientas reales de Linux** (no reimplementar codecs ni ADB desde cero):
+    - **Cámara virtual:** `v4l2loopback` (`/dev/video*`, idealmente configurable, por defecto `/dev/video10`).
+    - **Audio virtual:** PipeWire/PulseAudio vía `pipewire-pulse` o `pactl` (creando opcionalmente un *null-sink* / fuente virtual dedicada `droidau_audio` para no mezclar con `default`).
+    - **Transporte:**
+      - Modo **USB**: gestionar `adb devices`, validar que haya dispositivo autorizado y configurar `adb forward tcp:<puerto> tcp:<puerto>` (y limpiar forwards al detener).
+      - Modo **Wi-Fi**: conectar a `<host>:<video_port>` y `<host>:<audio_port>` validando formato de IP/puerto.
+    - **Streaming:** lanzar y supervisar subprocesos `ffmpeg` (video y audio) con `-fflags nobuffer -flags low_delay`, capturando `stderr` en logs en lugar de ensuciar la TUI.
+
+  ### 2. Interfaz TUI (`ratatui` + `crossterm`)
+  - Si se ejecuta `droidau` sin subcomandos (o `droidau tui`), abrir una interfaz TUI moderna con bordes redondeados, colores oscuros sobrios y barra inferior de atajos:
+    - Selector de modo: **USB (ADB)** o **Wi-Fi** (con campo editable para IP del teléfono, puertos de video/audio y ruta `/dev/video*`).
+    - Panel de estado en vivo: estado del daemon (`Corriendo / Detenido`), PID, estado de `adb`, existencia del dispositivo `v4l2loopback`, estado de `ffmpeg` (video/audio) y tiempo activo.
+    - Panel de logs en vivo leyendo las últimas líneas del archivo de log (`~/.local/state/droidau/droidau.log` o `$XDG_RUNTIME_DIR/droidau/droidau.log`).
+    - Controles por teclado: `Tab` cambiar sección, `s` iniciar/detener, `d` mandar a segundo plano (daemon) sin cortar el stream al salir de la TUI, `m` alternar USB/Wi-Fi, `r` refrescar estado y `q` salir.
+  - Restaurar SIEMPRE la terminal (raw mode / alternate screen) mediante un `Drop` guard y un `panic` hook para no dejar el TTY roto si ocurre un error.
+
+  ### 3. Modo CLI y segundo plano (Daemon)
+  - Implementar subcomandos con `clap`:
+    - `droidau tui` (acción por defecto si no hay argumentos).
+    - `droidau start --mode <usb|wifi> [--host <IP>] [--video-port 4747] [--audio-port 4748] [--video-dev /dev/video10] [--daemon]`
+    - `droidau stop` (terminar de forma limpia el proceso principal y los hijos `ffmpeg`, limpiar `adb forward` y el archivo PID).
+    - `droidau status` (verificar si el PID realmente sigue vivo en `/proc/<pid>` y detectar PIDs huérfanos).
+    - `droidau logs` (mostrar las últimas líneas del log).
+  - Usar `$XDG_RUNTIME_DIR/droidau/` (con fallback a `/tmp/droidau-<uid>/`) para `droidau.pid` y `droidau.log`.
+  - Manejar señales (`SIGTERM`, `SIGINT`) para no dejar procesos `ffmpeg` zombis ni huérfanos.
+
+  ### 4. Empaquetado nativo para Arch Linux (instalar y desinstalar con `pacman`)
+  - Incluye un directorio `packaging/arch/` con:
+    - `PKGBUILD` listo para `makepkg -si` que compile el binario con `cargo build --release --locked` (o `--release`), declare correctamente `depends` (`ffmpeg`, `android-tools`, `v4l2loopback-dkms`, `pipewire-pulse` o `libpulse`) y `makedepends` (`rust`, `cargo`), e instale:
+      - El binario en `/usr/bin/droidau`.
+      - Una unidad opcional `systemd --user` en `/usr/lib/systemd/user/droidau.service`.
+      - Un archivo de licencia en `/usr/share/licenses/droidau/`.
+    - `droidau.install` (opcional) con mensajes `post_install` / `post_remove` claros indicando cómo cargar `v4l2loopback` si no está activo y cómo habilitar/deshabilitar el servicio de usuario.
+  - De forma que desinstalarlo sea literalmente: `sudo pacman -Rns droidau` (sin dejar binarios sueltos en `/usr/local/bin` ni archivos huérfanos).
+  - Incluye también en el `README.md` los comandos exactos para compilar, instalar con `makepkg -si`, probar y desinstalar con `sudo pacman -Rns droidau`.
+
+  ### 5. Estructura del proyecto y criterios de calidad (evitar errores)
+  - Organizar en módulos claros: `src/main.rs`, `src/cli.rs`, `src/config.rs`, `src/backend.rs` (adb, ffmpeg, v4l2, pipewire), `src/daemon.rs`, `src/tui.rs`.
+  - Verificar que todas las dependencias en `Cargo.toml` sean versiones vigentes y compatibles (`ratatui`, `crossterm`, `clap`, `anyhow`, `serde`, `toml`, `nix` o `ctrlc` para señales). No usar imports obsoletos de `tui-rs`.
+  - No usar `.unwrap()` en rutas de entrada de usuario, procesos externos ni archivos. Validar que `ffmpeg`, `adb` y `/dev/video*` existan y mostrar errores claros y accionables tanto en CLI como en la TUI.
+  - Ejecutar `cargo check`, `cargo clippy` y `cargo build --release` sin errores ni warnings críticos.
+  - Documentar explícitamente en el `README.md` que `droidau` es el **receptor/puente en Linux** y qué protocolo/formato espera recibir desde el teléfono Android (por ejemplo, stream MJPEG/H264 por TCP para video y PCM/Opus por TCP para audio).
+- **L2** (2026-12-21): Environment & routing note: `gentle-ai-explore` unavailable (`models/gemini-4-argon` HTTP 404); `gentle-ai` CLI not installed (`Receipt-driven development: unknown`). Toolchain verified: `rustc 1.100.1`, `cargo 1.100.1`, `ffmpeg`, `pactl`, `makepkg`, `git` installed (`adb` absent on host, tested via mock PATH binaries and actionable missing-binary errors). Dependent Rust crate modules execute inline on feature branch `feat/droidau` in `/home/armando/Projects/droidau`.
