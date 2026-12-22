@@ -104,6 +104,12 @@ impl StreamConfig {
     }
 
     pub fn validate_format(&self) -> Result<()> {
+        let allow_file = std::env::var("DROIDAU_ALLOW_FILE_VIDEO_DEV")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        self.validate_format_with_file_override(allow_file)
+    }
+
+    pub fn validate_format_with_file_override(&self, allow_file_video_dev: bool) -> Result<()> {
         if self.video_port == 0 {
             bail!("El puerto de video debe estar entre 1 y 65535");
         }
@@ -117,7 +123,9 @@ impl StreamConfig {
             );
         }
 
-        validate_v4l2_path(&self.video_dev)?;
+        if !allow_file_video_dev {
+            validate_v4l2_path(&self.video_dev)?;
+        }
 
         let vfmt = self.video_format.trim().to_ascii_lowercase();
         if !matches!(vfmt.as_str(), "auto" | "mjpeg" | "h264" | "mpegts") {
@@ -145,6 +153,12 @@ impl StreamConfig {
 
 pub fn validate_v4l2_path(path: &Path) -> Result<()> {
     let raw = path.to_str().context("La ruta del dispositivo de video contiene caracteres no UTF-8")?;
+    if std::env::var("DROIDAU_ALLOW_FILE_VIDEO_DEV")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        && !raw.trim().is_empty()
+    {
+        return Ok(());
+    }
     let Some(suffix) = raw.strip_prefix("/dev/video") else {
         bail!(
             "Ruta de cámara virtual inválida '{raw}': debe tener formato /dev/video<N> (ej. /dev/video10)"

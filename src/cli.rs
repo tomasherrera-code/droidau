@@ -32,6 +32,8 @@ pub enum Commands {
     /// Mostrar las últimas líneas del archivo de log
     Logs(LogsArgs),
     #[command(hide = true)]
+    DaemonLaunch(StartArgs),
+    #[command(hide = true)]
     DaemonWorker(StartArgs),
 }
 
