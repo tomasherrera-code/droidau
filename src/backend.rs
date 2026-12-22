@@ -783,21 +783,58 @@ pub fn setup_virtual_audio(pactl_bin: &Path, sink_name: &str) -> Result<VirtualA
         loaded_modules.push(id);
     }
 
-    let master_arg = format!("master={sink_name}.monitor");
-    let source_arg = format!("source_name={sink_name}_mic");
-    let source_props = "source_properties=device.description=Droidau_Microphone";
-    if let Ok(remap_out) = Command::new(pactl_bin)
+    // Create a virtual microphone source (not a remap of the monitor)
+    // Using module-virtual-source with proper properties so PipeWire/WhatsApp recognizes it as a real microphone
+    // Format: mono, 48kHz, s16le to match Android AudioRecord output (downmixed in ffmpeg)
+    let source_name = format!("{sink_name}_mic");
+    let source_props = format!(
+        "source_properties=device.description=Droidau_Microphone media.class=Audio/Source/Virtual device.icon_name=audio-input-microphone node.name={source_name} node.description=Droidau_Microphone");
+    let source_mod_out = Command::new(pactl_bin)
         .args([
             "load-module",
-            "module-remap-source",
-            &master_arg,
-            &source_arg,
-            source_props,
+            "module-virtual-source",
+            &format!("source_name={source_name}"),
+            "format=s16le",
+            "rate=48000",
+            "channels=1",
+            &source_props,
         ])
         .stdin(Stdio::null())
         .output()
-        && remap_out.status.success()
-        && let Ok(id) = String::from_utf8_lossy(&remap_out.stdout)
+        .context("Error al ejecutar 'pactl load-module module-virtual-source'")?;
+
+    if !source_mod_out.status.success() {
+        let stderr = String::from_utf8_lossy(&source_mod_out.stderr).trim().to_string();
+        bail!("No se pudo crear la fuente virtual '{source_name}' con pactl: {stderr}");
+    }
+
+    if let Ok(id) = String::from_utf8_lossy(&source_mod_out.stdout)
+        .trim()
+        .parse::<u32>()
+    {
+        loaded_modules.push(id);
+    }
+
+    // Also create a loopback from the sink monitor to the virtual source
+    // so audio from Android mic flows into the virtual microphone
+    let master_arg = format!("source={sink_name}.monitor");
+    let sink_arg = format!("sink={source_name}");
+    let loopback_props = "source_properties=device.description=Droidau_Loopback";
+    let loopback_out = Command::new(pactl_bin)
+        .args([
+            "load-module",
+            "module-loopback",
+            &master_arg,
+            &sink_arg,
+            "latency_msec=1",
+            loopback_props,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .context("Error al ejecutar 'pactl load-module module-loopback'")?;
+
+    if loopback_out.status.success()
+        && let Ok(id) = String::from_utf8_lossy(&loopback_out.stdout)
             .trim()
             .parse::<u32>()
     {
@@ -882,13 +919,14 @@ pub fn build_audio_ffmpeg_args(cfg: &StreamConfig) -> Vec<String> {
 
     if !cfg.external_tcp {
         // Android AudioRecord / scrcpy-server `audio_codec=raw` emits 48kHz stereo signed 16-bit LE PCM
+        // Downmix to mono (1 channel) for virtual microphone compatibility
         args.extend([
             "-f".to_string(),
             "s16le".to_string(),
             "-ar".to_string(),
             "48000".to_string(),
             "-ac".to_string(),
-            "2".to_string(),
+            "1".to_string(),
         ]);
     } else {
         let fmt = cfg.audio_format.trim().to_ascii_lowercase();
@@ -1074,19 +1112,22 @@ mod tests {
             &tmp,
             "pactl",
             &format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"list\" ]; then\n  echo \"0\talsa_output.pci\"\n  exit 0\nelif [ \"$1\" = \"load-module\" ] && [ \"$2\" = \"module-null-sink\" ]; then\n  echo \"42\"\n  exit 0\nelif [ \"$1\" = \"load-module\" ] && [ \"$2\" = \"module-remap-source\" ]; then\n  echo \"43\"\n  exit 0\nfi\nexit 0\n",
+                "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"list\" ]; then\n  echo \"0\talsa_output.pci\"\n  exit 0\nelif [ \"$1\" = \"load-module\" ] && [ \"$2\" = \"module-null-sink\" ]; then\n  echo \"42\"\n  exit 0\nelif [ \"$1\" = \"load-module\" ] && [ \"$2\" = \"module-virtual-source\" ]; then\n  echo \"43\"\n  exit 0\nelif [ \"$1\" = \"load-module\" ] && [ \"$2\" = \"module-loopback\" ]; then\n  echo \"44\"\n  exit 0\nfi\nexit 0\n",
                 log.display()
             ),
         )?;
 
         let setup = setup_virtual_audio(&pactl, "droidau_audio")?;
         assert_eq!(setup.sink_name, "droidau_audio");
-        assert_eq!(setup.loaded_modules, vec![42, 43]);
+        assert_eq!(setup.loaded_modules, vec![42, 43, 44]);
 
         teardown_virtual_audio(&pactl, &setup.loaded_modules);
         let recorded = fs::read_to_string(&log)?;
         fs::remove_dir_all(&tmp)?;
         assert!(recorded.contains("load-module module-null-sink sink_name=droidau_audio"));
+        assert!(recorded.contains("load-module module-virtual-source"));
+        assert!(recorded.contains("load-module module-loopback"));
+        assert!(recorded.contains("unload-module 44"));
         assert!(recorded.contains("unload-module 43"));
         assert!(recorded.contains("unload-module 42"));
         Ok(())
@@ -1115,7 +1156,7 @@ mod tests {
         assert!(a_args.windows(2).any(|w| w == ["-fflags", "nobuffer"]));
         assert!(a_args.windows(2).any(|w| w == ["-flags", "low_delay"]));
         assert!(a_args.windows(2).any(|w| w == ["-ar", "48000"]));
-        assert!(a_args.windows(2).any(|w| w == ["-ac", "2"]));
+        assert!(a_args.windows(2).any(|w| w == ["-ac", "1"]));
         assert!(a_args.windows(2).any(|w| w == ["-f", "pulse"]));
         assert!(
             !a_args.iter().any(|a| a.contains("?timeout=5000000")),
