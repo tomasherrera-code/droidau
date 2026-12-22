@@ -1,0 +1,16 @@
+[Unit]
+Description=Droidau — Receptor de cámara (v4l2loopback) y audio (PipeWire/PulseAudio) desde Android
+After=pipewire.service pipewire-pulse.service pulseaudio.service
+
+[Service]
+Type=simple
+Environment="DROIDAU_ARGS=--mode usb --video-port 4747 --audio-port 4748 --video-dev /dev/video10"
+EnvironmentFile=-%h/.config/droidau/droidau.env
+ExecStart=/bin/sh -c 'exec /usr/bin/droidau start $DROIDAU_ARGS'
+KillSignal=SIGTERM
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

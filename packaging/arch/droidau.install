@@ -1,0 +1,36 @@
+post_install() {
+  cat <<'EOF'
+==> droidau se instaló correctamente en /usr/bin/droidau.
+
+1) Si el módulo v4l2loopback no está cargado todavía, actívalo con:
+     sudo modprobe v4l2loopback video_nr=10 card_label="Droidau Camera" exclusive_caps=1
+
+   (Opcional) Para cargarlo automáticamente al arrancar Arch Linux:
+     echo "v4l2loopback" | sudo tee /etc/modules-load.d/droidau.conf
+     echo 'options v4l2loopback video_nr=10 card_label="Droidau Camera" exclusive_caps=1' | sudo tee /etc/modprobe.d/droidau.conf
+
+2) Ejecuta la interfaz TUI interactiva con:
+     droidau
+
+3) (Opcional) Para habilitar el servicio en segundo plano con systemd --user:
+     systemctl --user daemon-reload
+     systemctl --user enable --now droidau.service
+EOF
+}
+
+post_upgrade() {
+  post_install
+}
+
+post_remove() {
+  cat <<'EOF'
+==> droidau fue desinstalado del sistema.
+
+- Si tenías habilitado el servicio de usuario, desactívalo en tu sesión con:
+    systemctl --user disable --now droidau.service
+    systemctl --user daemon-reload
+
+- Si ya no necesitas la cámara virtual en esta sesión:
+    sudo modprobe -r v4l2loopback
+EOF
+}

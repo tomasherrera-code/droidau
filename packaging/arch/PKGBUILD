@@ -1,0 +1,48 @@
+# Maintainer: Armando <armando@localhost>
+pkgname=droidau
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Herramienta CLI y TUI en Rust para retransmitir cámara (v4l2loopback) y audio (PipeWire/PulseAudio) desde Android vía USB (ADB) o Wi-Fi"
+arch=('x86_64' 'aarch64')
+url="https://github.com/armando/droidau"
+license=('MIT')
+depends=('ffmpeg' 'android-tools' 'v4l2loopback-dkms' 'pipewire-pulse' 'libpulse')
+makedepends=('rust' 'cargo')
+install=droidau.install
+source=('droidau.service')
+sha256sums=('SKIP')
+
+_project_root() {
+  realpath "$startdir/../.."
+}
+
+prepare() {
+  local root
+  root="$(_project_root)"
+  mkdir -p "$srcdir/$pkgname-$pkgver"
+  cp -af \
+    "$root/Cargo.toml" \
+    "$root/Cargo.lock" \
+    "$root/LICENSE" \
+    "$root/README.md" \
+    "$root/src" \
+    "$root/tests" \
+    "$srcdir/$pkgname-$pkgver/"
+}
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  CARGO_TARGET_DIR=target cargo build --release --locked
+}
+
+check() {
+  cd "$srcdir/$pkgname-$pkgver"
+  CARGO_TARGET_DIR=target cargo test --locked
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+  install -Dm755 "target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
+  install -Dm644 "$srcdir/droidau.service" "$pkgdir/usr/lib/systemd/user/droidau.service"
+  install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
