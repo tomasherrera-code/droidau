@@ -18,7 +18,7 @@ use crate::backend::{
     is_tcp_adb_serial, probe_adb_state, probe_phone_wifi_ip, probe_v4l2_device, read_log_tail,
 };
 use crate::config::{
-    CameraFacing, DEFAULT_HOST, RuntimePaths, StreamConfig, TransportMode, load_or_default_config,
+    CameraFacing, RuntimePaths, StreamConfig, TransportMode, load_or_default_config,
     save_config_file, user_config_path,
 };
 use crate::daemon::{
@@ -188,13 +188,14 @@ impl TuiApp {
         self.adb_state = probe_adb_state(&self.tools);
 
         if !self.wifi_ip_probed
-            && self.config.host == DEFAULT_HOST
             && let (Some(adb_bin), AdbState::Authorized { serials }) =
                 (self.tools.adb.as_deref(), &self.adb_state)
             && let Some(usb_serial) = serials.iter().find(|s| !is_tcp_adb_serial(s))
         {
             self.wifi_ip_probed = true;
-            if let Some(detected_ip) = probe_phone_wifi_ip(adb_bin, usb_serial) {
+            if let Some(detected_ip) = probe_phone_wifi_ip(adb_bin, usb_serial)
+                && self.config.host != detected_ip
+            {
                 self.config.host = detected_ip;
                 self.persist_config_best_effort();
             }
@@ -233,12 +234,18 @@ impl TuiApp {
                 ));
             }
             ConfigField::VirtualAudio => {
-                self.config.virtual_audio = !self.config.virtual_audio;
+                self.config.audio_enabled = !self.config.audio_enabled;
+                if self.config.audio_enabled {
+                    self.config.virtual_audio = true;
+                }
                 self.persist_config_best_effort();
-                let desc = if self.config.virtual_audio {
-                    format!("Sink virtual '{}' activado", self.config.audio_sink_name)
+                let desc = if self.config.audio_enabled {
+                    format!(
+                        "Micrófono virtual '{}_mic' activado (sin eco local)",
+                        self.config.audio_sink_name
+                    )
                 } else {
-                    "Salida PulseAudio/PipeWire 'default' seleccionada".to_string()
+                    "Micrófono desactivado (solo cámara)".to_string()
                 };
                 self.banner = Some((true, desc));
             }
@@ -675,7 +682,7 @@ fn render_config_pane(frame: &mut Frame, area: Rect, app: &TuiApp) {
             ConfigField::VideoPort => "Puerto video  ",
             ConfigField::AudioPort => "Puerto audio  ",
             ConfigField::VideoDev => "Cámara v4l2   ",
-            ConfigField::VirtualAudio => "Audio virtual ",
+            ConfigField::VirtualAudio => "Micrófono     ",
         };
         let label_style = if is_selected {
             Style::default().fg(FG_PRIMARY).bold()
@@ -722,10 +729,12 @@ fn render_config_pane(frame: &mut Frame, area: Rect, app: &TuiApp) {
                 ConfigField::AudioPort => app.config.audio_port.to_string(),
                 ConfigField::VideoDev => app.config.video_dev.to_string_lossy().into_owned(),
                 ConfigField::VirtualAudio => {
-                    if app.config.virtual_audio {
-                        format!("● {}", app.config.audio_sink_name)
+                    if !app.config.audio_enabled {
+                        "○ Silenciado (solo cámara)".to_string()
+                    } else if app.config.virtual_audio {
+                        format!("● {}_mic (sin eco)", app.config.audio_sink_name)
                     } else {
-                        "○ default".to_string()
+                        "● default".to_string()
                     }
                 }
                 ConfigField::Mode | ConfigField::CameraFacing => String::new(),
@@ -1048,7 +1057,9 @@ mod tests {
                 audio_ffmpeg_pid: Some(4244),
                 adb_serial: Some("27dc5f56".to_string()),
                 audio_sink_name: Some("droidau_audio".to_string()),
-                loaded_pactl_modules: vec![12],
+                audio_mic_source: Some("droidau_audio_mic".to_string()),
+                previous_default_source: None,
+                loaded_pactl_modules: vec![12, 13],
             }),
             video_alive: true,
             audio_alive: true,
@@ -1147,6 +1158,8 @@ mod tests {
                 audio_ffmpeg_pid: None,
                 adb_serial: Some("192.168.1.191:5555".to_string()),
                 audio_sink_name: None,
+                audio_mic_source: None,
+                previous_default_source: None,
                 loaded_pactl_modules: vec![],
             }),
             video_alive: true,

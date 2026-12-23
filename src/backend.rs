@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{StreamConfig, validate_v4l2_path};
+use crate::config::{DEFAULT_HOST, StreamConfig, validate_v4l2_path};
 
 pub const ANDROID_SERVER_REMOTE_PATH: &str = "/data/local/tmp/droidau-server.jar";
 static SCID_COUNTER: AtomicU32 = AtomicU32::new(1);
@@ -23,6 +23,7 @@ pub struct ToolPaths {
     pub adb: Option<PathBuf>,
     pub ffmpeg: Option<PathBuf>,
     pub pactl: Option<PathBuf>,
+    pub pw_link: Option<PathBuf>,
     pub scrcpy_bin: Option<PathBuf>,
     pub scrcpy_server: Option<PathBuf>,
 }
@@ -40,6 +41,7 @@ impl ToolPaths {
             adb: find_executable("adb", path_var),
             ffmpeg: find_executable("ffmpeg", path_var),
             pactl: find_executable("pactl", path_var),
+            pw_link: find_executable("pw-link", path_var),
             scrcpy_bin: find_executable("scrcpy", path_var),
             scrcpy_server: discover_scrcpy_server_jar(false),
         }
@@ -290,7 +292,7 @@ pub fn probe_phone_wifi_ip(adb_bin: &Path, serial: &str) -> Option<String> {
     None
 }
 
-fn is_serial_responsive(adb_bin: &Path, serial: &str) -> bool {
+pub fn is_serial_responsive(adb_bin: &Path, serial: &str) -> bool {
     Command::new(adb_bin)
         .args(["-s", serial, "get-state"])
         .stdin(Stdio::null())
@@ -298,80 +300,226 @@ fn is_serial_responsive(adb_bin: &Path, serial: &str) -> bool {
         .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "device")
 }
 
+fn find_matching_authorized_wifi_serial(
+    adb_bin: &Path,
+    target: &str,
+    prefix: &str,
+) -> Option<String> {
+    if let AdbState::Authorized { serials } = probe_adb_state_with_bin(adb_bin)
+        && let Some(found) = serials
+            .iter()
+            .find(|s| *s == target || s.starts_with(prefix))
+        && is_serial_responsive(adb_bin, found)
+    {
+        return Some(found.clone());
+    }
+    None
+}
+
+fn disconnect_stale_wifi_transports(adb_bin: &Path, target: &str, prefix: &str) {
+    let Ok(out) = Command::new(adb_bin)
+        .arg("devices")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("List of devices") || line.starts_with('*') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(serial) = parts.next() else {
+            continue;
+        };
+        let Some(state) = parts.next() else {
+            continue;
+        };
+        if (serial == target || serial.starts_with(prefix))
+            && (state != "device" || !is_serial_responsive(adb_bin, serial))
+        {
+            let _ = Command::new(adb_bin)
+                .args(["disconnect", serial])
+                .stdin(Stdio::null())
+                .output();
+        }
+    }
+}
+
 /// Ensures Wireless ADB (`<host>:5555`) is active and authorized:
-/// 1. Reuses existing `<host>:<port>` session if responsive.
-/// 2. If a USB device is currently plugged in, automatically bootstraps `adb -s <usb> tcpip 5555`.
-/// 3. Runs `adb connect <host>:5555` and verifies authorization.
+/// 1. Reuses existing `<host>:<port>` session if responsive, or disconnects wedged `offline` TCP transports.
+/// 2. Tries a fast-path `adb connect <host>:5555` in case the phone already has TCP ADB enabled without USB.
+/// 3. If a USB device is plugged in, automatically bootstraps `adb -s <usb> tcpip 5555` and retries `adb connect`.
 pub fn ensure_wifi_adb_serial(
     adb_bin: &Path,
     host: &str,
     log_file: Option<&Path>,
 ) -> Result<String> {
-    let clean_host = host.trim();
-    let target = format!("{clean_host}:5555");
-    let prefix = format!("{clean_host}:");
+    ensure_wifi_adb_serial_with_timings(
+        adb_bin,
+        host,
+        log_file,
+        Duration::from_millis(900),
+        Duration::from_millis(450),
+        8,
+    )
+}
 
+fn ensure_wifi_adb_serial_with_timings(
+    adb_bin: &Path,
+    host: &str,
+    log_file: Option<&Path>,
+    tcpip_restart_delay: Duration,
+    retry_delay: Duration,
+    max_connect_attempts: usize,
+) -> Result<String> {
+    let mut clean_host = host.trim().to_string();
     let initial = probe_adb_state_with_bin(adb_bin);
-    if let AdbState::Authorized { ref serials } = initial
-        && let Some(existing) = serials
-            .iter()
-            .find(|s| *s == &target || s.starts_with(&prefix))
-    {
-        if is_serial_responsive(adb_bin, existing) {
-            return Ok(existing.clone());
-        }
-        let _ = Command::new(adb_bin)
-            .args(["disconnect", existing])
-            .stdin(Stdio::null())
-            .output();
-    }
+    let mut detected_usb_wlan_ip: Option<String> = None;
 
-    // Bootstrap `adb tcpip 5555` automatically if phone is plugged in via USB
+    // Detect live wlan0 IP when USB is plugged in:
+    // - If host is placeholder/empty, adopt detected IP immediately.
+    // - If host is a stale DHCP lease from an older session, keep detected IP ready for automatic fallback.
     if let AdbState::Authorized { ref serials } = initial
         && let Some(usb_serial) = serials.iter().find(|s| !is_tcp_adb_serial(s))
+        && let Some(detected_ip) = probe_phone_wifi_ip(adb_bin, usb_serial)
     {
-        if let Some(log) = log_file {
+        if clean_host == DEFAULT_HOST || clean_host.is_empty() {
+            if let Some(log) = log_file {
+                append_log_line(
+                    log,
+                    "INFO",
+                    &format!("IP Wi-Fi del teléfono detectada automáticamente: {detected_ip}"),
+                );
+            }
+            clean_host = detected_ip.clone();
+        } else if clean_host != detected_ip
+            && let Some(log) = log_file
+        {
             append_log_line(
                 log,
-                "INFO",
+                "WARN",
                 &format!(
-                    "Activando ADB inalámbrico (tcpip 5555) en el dispositivo USB {usb_serial}..."
+                    "Host configurado ({clean_host}) difiere de la IP wlan0 actual del teléfono ({detected_ip}); se usará fallback automático si '{clean_host}' no responde"
                 ),
             );
         }
-        let _ = Command::new(adb_bin)
-            .args(["-s", usb_serial, "tcpip", "5555"])
-            .stdin(Stdio::null())
-            .output();
-        thread::sleep(Duration::from_millis(1400));
+        detected_usb_wlan_ip = Some(detected_ip);
     }
 
-    let connect_out = Command::new(adb_bin)
-        .args(["connect", &target])
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("No se pudo ejecutar 'adb connect {target}'"))?;
+    let mut candidate_hosts = vec![clean_host.clone()];
+    if let Some(det) = detected_usb_wlan_ip
+        && det != clean_host
+    {
+        candidate_hosts.push(det);
+    }
 
-    let connect_msg = format!(
-        "{} {}",
-        String::from_utf8_lossy(&connect_out.stdout).trim(),
-        String::from_utf8_lossy(&connect_out.stderr).trim()
+    let has_usb = matches!(
+        initial,
+        AdbState::Authorized { ref serials } if serials.iter().any(|s| !is_tcp_adb_serial(s))
     );
+    let mut tcpip_bootstrapped = false;
+    let mut last_connect_msg = String::new();
+    let mut last_target = format!("{clean_host}:5555");
 
-    for _ in 0..8 {
-        if let AdbState::Authorized { serials } = probe_adb_state_with_bin(adb_bin)
-            && let Some(found) = serials
-                .iter()
-                .find(|s| *s == &target || s.starts_with(&prefix))
+    for (idx, candidate_host) in candidate_hosts.iter().enumerate() {
+        let target = format!("{candidate_host}:5555");
+        let prefix = format!("{candidate_host}:");
+        last_target.clone_from(&target);
+
+        if idx > 0
+            && let Some(log) = log_file
         {
-            return Ok(found.clone());
+            append_log_line(
+                log,
+                "INFO",
+                &format!("Cambiando automáticamente a la IP Wi-Fi actual del teléfono: {target}"),
+            );
         }
-        thread::sleep(Duration::from_millis(250));
+
+        if let Some(existing) = find_matching_authorized_wifi_serial(adb_bin, &target, &prefix) {
+            return Ok(existing);
+        }
+
+        disconnect_stale_wifi_transports(adb_bin, &target, &prefix);
+
+        if !has_usb {
+            if let Ok(connect_out) = Command::new(adb_bin)
+                .args(["connect", &target])
+                .stdin(Stdio::null())
+                .output()
+            {
+                last_connect_msg = format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&connect_out.stdout).trim(),
+                    String::from_utf8_lossy(&connect_out.stderr).trim()
+                )
+                .trim()
+                .to_string();
+            }
+            if let Some(found) = find_matching_authorized_wifi_serial(adb_bin, &target, &prefix) {
+                return Ok(found);
+            }
+        }
+
+        if !tcpip_bootstrapped
+            && let AdbState::Authorized { ref serials } = initial
+            && let Some(usb_serial) = serials.iter().find(|s| !is_tcp_adb_serial(s))
+        {
+            if let Some(log) = log_file {
+                append_log_line(
+                    log,
+                    "INFO",
+                    &format!(
+                        "Activando ADB inalámbrico (tcpip 5555) en el dispositivo USB {usb_serial}..."
+                    ),
+                );
+            }
+            let _ = Command::new(adb_bin)
+                .args(["-s", usb_serial, "tcpip", "5555"])
+                .stdin(Stdio::null())
+                .output();
+            thread::sleep(tcpip_restart_delay);
+            tcpip_bootstrapped = true;
+        }
+
+        // When multiple candidates exist (stale configured IP + live wlan0 IP), probe stale IP quickly (2 tries)
+        // before falling back to the live wlan0 IP with the full retry budget.
+        let attempts = if idx + 1 < candidate_hosts.len() {
+            max_connect_attempts.clamp(1, 2)
+        } else {
+            max_connect_attempts.max(1)
+        };
+
+        for attempt in 0..attempts {
+            disconnect_stale_wifi_transports(adb_bin, &target, &prefix);
+            let connect_out = Command::new(adb_bin)
+                .args(["connect", &target])
+                .stdin(Stdio::null())
+                .output()
+                .with_context(|| format!("No se pudo ejecutar 'adb connect {target}'"))?;
+
+            last_connect_msg = format!(
+                "{} {}",
+                String::from_utf8_lossy(&connect_out.stdout).trim(),
+                String::from_utf8_lossy(&connect_out.stderr).trim()
+            )
+            .trim()
+            .to_string();
+
+            if let Some(found) = find_matching_authorized_wifi_serial(adb_bin, &target, &prefix) {
+                return Ok(found);
+            }
+            if attempt + 1 < attempts {
+                thread::sleep(retry_delay);
+            }
+        }
     }
 
     bail!(
-        "No se pudo conectar por ADB Wi-Fi a '{target}' ({}). Conecta el teléfono una vez por cable USB para habilitar 'adb tcpip 5555' automáticamente y verifica que PC y teléfono estén en la misma red Wi-Fi.",
-        connect_msg.trim()
+        "No se pudo conectar por ADB Wi-Fi a '{last_target}' ({last_connect_msg}). Conecta el teléfono una vez por cable USB para habilitar 'adb tcpip 5555' automáticamente y verifica que PC y teléfono estén en la misma red Wi-Fi."
     )
 }
 
@@ -554,6 +702,38 @@ pub fn detect_scrcpy_server_version(tools: &ToolPaths, adb_bin: &Path, serial: &
     "5.1".to_string()
 }
 
+pub fn ensure_remote_server_jar(adb_bin: &Path, serial: &str, server_jar: &Path) -> Result<()> {
+    let exists = Command::new(adb_bin)
+        .args([
+            "-s",
+            serial,
+            "shell",
+            &format!("[ -s {ANDROID_SERVER_REMOTE_PATH} ]"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+
+    if !exists {
+        push_scrcpy_server(adb_bin, serial, server_jar)?;
+    }
+    Ok(())
+}
+
+/// Terminates any orphaned `app_process` still running `droidau-server.jar` on the Android phone
+/// so Camera2 and AudioRecord locks are never left held across crashes or Wi-Fi drops.
+pub fn cleanup_remote_android_agents(adb_bin: &Path, serial: &str) {
+    let script = "for pid in $(pidof app_process app_process64 2>/dev/null); do grep -qa droidau-server.jar /proc/$pid/cmdline 2>/dev/null && kill -9 $pid 2>/dev/null; done; true";
+    let _ = Command::new(adb_bin)
+        .args(["-s", serial, "shell", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 pub fn spawn_android_camera_server(
     adb_bin: &Path,
     serial: &str,
@@ -578,8 +758,11 @@ pub fn spawn_android_mic_server(
     scid: &str,
     log_file: &Path,
 ) -> Result<Child> {
+    // Use `mic-voice-communication` (`AudioSource.VOICE_COMMUNICATION`) to enable Android's
+    // hardware Acoustic Echo Canceler (AEC), Noise Suppressor (NS), and Automatic Gain Control (AGC)
+    // for WhatsApp voice notes and full-duplex Discord calls.
     let remote_cmd = format!(
-        "CLASSPATH={ANDROID_SERVER_REMOTE_PATH} exec app_process / com.genymobile.scrcpy.Server {server_version} scid={scid} log_level=info video=false audio=true control=false audio_source=mic audio_codec=raw tunnel_forward=true raw_stream=true cleanup=false"
+        "CLASSPATH={ANDROID_SERVER_REMOTE_PATH} exec app_process / com.genymobile.scrcpy.Server {server_version} scid={scid} log_level=info video=false audio=true control=false audio_source=mic-voice-communication audio_codec=raw tunnel_forward=true raw_stream=true cleanup=false"
     );
     spawn_logged_adb_shell(adb_bin, serial, &remote_cmd, log_file, "android-mic")
 }
@@ -726,10 +909,113 @@ pub fn validate_v4l2_ready(path: &Path, allow_regular_file: bool) -> Result<()> 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirtualAudioSetup {
     pub sink_name: String,
+    pub mic_source_name: String,
     pub loaded_modules: Vec<u32>,
+    #[serde(default)]
+    pub previous_default_source: Option<String>,
 }
 
-pub fn setup_virtual_audio(pactl_bin: &Path, sink_name: &str) -> Result<VirtualAudioSetup> {
+fn query_pactl_single_line(pactl_bin: &Path, subcmd: &str) -> Option<String> {
+    let out = Command::new(pactl_bin)
+        .arg(subcmd)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!val.is_empty()).then_some(val)
+}
+
+fn unload_stale_droidau_modules(pactl_bin: &Path, sink_name: &str, mic_name: &str) {
+    let Ok(out) = Command::new(pactl_bin)
+        .args(["list", "short", "modules"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let sink_tag = format!("sink_name={sink_name}");
+    let mic_sink_tag = format!("sink_name={mic_name}");
+    let mic_source_tag = format!("source_name={mic_name}");
+    let monitor_tag = format!("{sink_name}.monitor");
+
+    let mut stale_ids = Vec::new();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(id_str) = parts.next() else {
+            continue;
+        };
+        if (line.contains(&sink_tag)
+            || line.contains(&mic_sink_tag)
+            || line.contains(&mic_source_tag)
+            || line.contains(&monitor_tag))
+            && let Ok(id) = id_str.parse::<u32>()
+        {
+            stale_ids.push(id);
+        }
+    }
+
+    for id in stale_ids.iter().rev() {
+        let _ = Command::new(pactl_bin)
+            .args(["unload-module", &id.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn link_pipewire_stereo_ports(
+    pw_link_bin: &Path,
+    sink_name: &str,
+    mic_name: &str,
+    max_attempts: usize,
+    retry_delay: Duration,
+) -> bool {
+    let fl_out = format!("{sink_name}:monitor_FL");
+    let fr_out = format!("{sink_name}:monitor_FR");
+    let fl_in = format!("{mic_name}:input_FL");
+    let fr_in = format!("{mic_name}:input_FR");
+
+    let link_pair = |src_port: &str, dst_port: &str| -> bool {
+        match Command::new(pw_link_bin)
+            .args([src_port, dst_port])
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => true,
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                stderr.contains("file exists") || stderr.contains("already")
+            }
+            Err(_) => false,
+        }
+    };
+
+    for attempt in 0..max_attempts.max(1) {
+        let fl_ok = link_pair(&fl_out, &fl_in);
+        let fr_ok = link_pair(&fr_out, &fr_in);
+        if fl_ok && fr_ok {
+            return true;
+        }
+        if attempt + 1 < max_attempts {
+            thread::sleep(retry_delay);
+        }
+    }
+    false
+}
+
+pub fn setup_virtual_audio(
+    pactl_bin: &Path,
+    pw_link_bin: Option<&Path>,
+    sink_name: &str,
+) -> Result<VirtualAudioSetup> {
     let list_out = Command::new(pactl_bin)
         .args(["list", "short", "sinks"])
         .stdin(Stdio::null())
@@ -748,32 +1034,37 @@ pub fn setup_virtual_audio(pactl_bin: &Path, sink_name: &str) -> Result<VirtualA
         );
     }
 
-    let sinks_text = String::from_utf8_lossy(&list_out.stdout);
-    let already_exists = sinks_text.lines().any(|line| {
-        line.split_whitespace()
-            .nth(1)
-            .is_some_and(|name| name == sink_name)
+    let mic_name = format!("{sink_name}_mic");
+    let prev_default_sink = query_pactl_single_line(pactl_bin, "get-default-sink")
+        .filter(|s| s != sink_name && s != &mic_name);
+    let prev_default_source = query_pactl_single_line(pactl_bin, "get-default-source").filter(|s| {
+        s != &mic_name && s != &format!("{sink_name}.monitor") && !s.starts_with(sink_name)
     });
 
-    if already_exists {
-        return Ok(VirtualAudioSetup {
-            sink_name: sink_name.to_string(),
-            loaded_modules: Vec::new(),
-        });
-    }
+    // Clean any leftover droidau modules from previous crashed runs so ports & routing start fresh
+    unload_stale_droidau_modules(pactl_bin, sink_name, &mic_name);
 
     let mut loaded_modules = Vec::new();
+
+    // 1. Internal isolated null-sink bus that FFmpeg writes into via `-f pulse -device <sink_name>`.
+    //    Audio sent here NEVER touches `alsa_output` (zero self-echo in speakers/headphones).
     let sink_arg = format!("sink_name={sink_name}");
-    let sink_props = "sink_properties=device.description=Droidau_Audio";
+    let sink_props = "sink_properties=device.description=Droidau_Audio_Bus";
     let sink_mod_out = Command::new(pactl_bin)
-        .args(["load-module", "module-null-sink", &sink_arg, sink_props])
+        .args([
+            "load-module",
+            "module-null-sink",
+            &sink_arg,
+            "channel_map=front-left,front-right",
+            sink_props,
+        ])
         .stdin(Stdio::null())
         .output()
         .context("Error al ejecutar 'pactl load-module module-null-sink'")?;
 
     if !sink_mod_out.status.success() {
         let stderr = String::from_utf8_lossy(&sink_mod_out.stderr).trim().to_string();
-        bail!("No se pudo crear el sink virtual '{sink_name}' con pactl: {stderr}");
+        bail!("No se pudo crear el bus de audio virtual '{sink_name}' con pactl: {stderr}");
     }
 
     if let Ok(id) = String::from_utf8_lossy(&sink_mod_out.stdout)
@@ -783,71 +1074,130 @@ pub fn setup_virtual_audio(pactl_bin: &Path, sink_name: &str) -> Result<VirtualA
         loaded_modules.push(id);
     }
 
-    // Create a virtual microphone source (not a remap of the monitor)
-    // Using module-virtual-source with proper properties so PipeWire/WhatsApp recognizes it as a real microphone
-    // Format: mono, 48kHz, s16le to match Android AudioRecord output (downmixed in ffmpeg)
-    let source_name = format!("{sink_name}_mic");
-    let source_props = format!(
-        "source_properties=device.description=Droidau_Microphone media.class=Audio/Source/Virtual device.icon_name=audio-input-microphone node.name={source_name} node.description=Droidau_Microphone");
-    let source_mod_out = Command::new(pactl_bin)
-        .args([
-            "load-module",
-            "module-virtual-source",
-            &format!("source_name={source_name}"),
-            "format=s16le",
-            "rate=48000",
-            "channels=1",
-            &source_props,
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .context("Error al ejecutar 'pactl load-module module-virtual-source'")?;
-
-    if !source_mod_out.status.success() {
-        let stderr = String::from_utf8_lossy(&source_mod_out.stderr).trim().to_string();
-        bail!("No se pudo crear la fuente virtual '{source_name}' con pactl: {stderr}");
+    // Preserve the user's real speakers/headphones as Default Sink so system playback never moves to the bus
+    if let Some(ref real_sink) = prev_default_sink {
+        let _ = Command::new(pactl_bin)
+            .args(["set-default-sink", real_sink])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 
-    if let Ok(id) = String::from_utf8_lossy(&source_mod_out.stdout)
-        .trim()
-        .parse::<u32>()
-    {
-        loaded_modules.push(id);
+    // 2. Create a true non-monitor Virtual Microphone (`Droidau_Microphone`):
+    //    - On PipeWire (with `pw-link`), load a second `support.null-audio-sink` node with
+    //      `media.class=Audio/Source/Virtual`: WirePlumber registers it directly under `Sources:`
+    //      (`Flags: HARDWARE DECIBEL_VOLUME LATENCY`, `Monitor of Sink: n/a`, NOT `device.class=filter`),
+    //      so WhatsApp Web (Firefox/Zen/Chrome), WhatsApp Desktop, and Discord detect it as a real microphone.
+    //    - Link `droidau_audio:monitor_FL/FR` -> `droidau_audio_mic:input_FL/FR` via `pw-link`.
+    //    - If `pw-link` is absent or fails (pure legacy PulseAudio), fall back cleanly to `module-remap-source`.
+    let mut pipewire_virtual_mic_ready = false;
+    if let Some(pw_link) = pw_link_bin {
+        let mic_sink_arg = format!("sink_name={mic_name}");
+        let mic_props =
+            "sink_properties=device.description=Droidau_Microphone device.icon_name=audio-input-microphone";
+        if let Ok(mic_out) = Command::new(pactl_bin)
+            .args([
+                "load-module",
+                "module-null-sink",
+                &mic_sink_arg,
+                "media.class=Audio/Source/Virtual",
+                "channel_map=front-left,front-right",
+                mic_props,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            && mic_out.status.success()
+            && let Ok(mic_mod_id) = String::from_utf8_lossy(&mic_out.stdout).trim().parse::<u32>()
+        {
+            if link_pipewire_stereo_ports(
+                pw_link,
+                sink_name,
+                &mic_name,
+                25,
+                Duration::from_millis(40),
+            ) {
+                loaded_modules.push(mic_mod_id);
+                pipewire_virtual_mic_ready = true;
+            } else {
+                let _ = Command::new(pactl_bin)
+                    .args(["unload-module", &mic_mod_id.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
     }
 
-    // Also create a loopback from the sink monitor to the virtual source
-    // so audio from Android mic flows into the virtual microphone
-    let master_arg = format!("source={sink_name}.monitor");
-    let sink_arg = format!("sink={source_name}");
-    let loopback_props = "source_properties=device.description=Droidau_Loopback";
-    let loopback_out = Command::new(pactl_bin)
-        .args([
-            "load-module",
-            "module-loopback",
-            &master_arg,
-            &sink_arg,
-            "latency_msec=1",
-            loopback_props,
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .context("Error al ejecutar 'pactl load-module module-loopback'")?;
+    if !pipewire_virtual_mic_ready {
+        let master_arg = format!("master={sink_name}.monitor");
+        let source_arg = format!("source_name={mic_name}");
+        let remap_props =
+            "source_properties=device.description=Droidau_Microphone device.icon_name=audio-input-microphone";
+        let remap_out = Command::new(pactl_bin)
+            .args([
+                "load-module",
+                "module-remap-source",
+                &master_arg,
+                &source_arg,
+                remap_props,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .context("Error al ejecutar 'pactl load-module module-remap-source'")?;
 
-    if loopback_out.status.success()
-        && let Ok(id) = String::from_utf8_lossy(&loopback_out.stdout)
+        if !remap_out.status.success() {
+            teardown_virtual_audio(pactl_bin, &loaded_modules, None);
+            let stderr = String::from_utf8_lossy(&remap_out.stderr).trim().to_string();
+            bail!("No se pudo crear el micrófono virtual '{mic_name}' con pactl: {stderr}");
+        }
+        if let Ok(id) = String::from_utf8_lossy(&remap_out.stdout)
             .trim()
             .parse::<u32>()
-    {
-        loaded_modules.push(id);
+        {
+            loaded_modules.push(id);
+        }
+    }
+
+    // Ensure unity gain / unmuted on both internal bus and virtual microphone, and promote as default mic
+    // so apps without an in-app mic dropdown (e.g. WhatsApp Web voice notes) use the phone mic immediately.
+    for args in [
+        ["set-sink-mute", sink_name, "0"].as_slice(),
+        ["set-sink-volume", sink_name, "100%"].as_slice(),
+        ["set-source-mute", &mic_name, "0"].as_slice(),
+        ["set-source-volume", &mic_name, "100%"].as_slice(),
+        ["set-default-source", &mic_name].as_slice(),
+    ] {
+        let _ = Command::new(pactl_bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 
     Ok(VirtualAudioSetup {
         sink_name: sink_name.to_string(),
+        mic_source_name: mic_name,
         loaded_modules,
+        previous_default_source: prev_default_source,
     })
 }
 
-pub fn teardown_virtual_audio(pactl_bin: &Path, modules: &[u32]) {
+pub fn teardown_virtual_audio(
+    pactl_bin: &Path,
+    modules: &[u32],
+    previous_default_source: Option<&str>,
+) {
+    if let Some(prev_src) = previous_default_source.filter(|s| !s.trim().is_empty()) {
+        let _ = Command::new(pactl_bin)
+            .args(["set-default-source", prev_src])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     for module_id in modules.iter().rev() {
         let _ = Command::new(pactl_bin)
             .args(["unload-module", &module_id.to_string()])
@@ -911,24 +1261,30 @@ pub fn build_audio_ffmpeg_args(cfg: &StreamConfig) -> Vec<String> {
         "nobuffer".to_string(),
         "-flags".to_string(),
         "low_delay".to_string(),
-        "-probesize".to_string(),
-        "16384".to_string(),
-        "-analyzeduration".to_string(),
-        "500000".to_string(),
     ];
 
     if !cfg.external_tcp {
-        // Android AudioRecord / scrcpy-server `audio_codec=raw` emits 48kHz stereo signed 16-bit LE PCM
-        // Downmix to mono (1 channel) for virtual microphone compatibility
+        // Android AudioRecord / scrcpy-server `audio_codec=raw` emits 48kHz 2-channel stereo signed 16-bit LE PCM
+        // (`192,000 bytes/sec`). Input MUST declare `-ac 2` so FFmpeg does not misinterpret stereo frames as 0.5x mono.
         args.extend([
+            "-probesize".to_string(),
+            "4096".to_string(),
+            "-analyzeduration".to_string(),
+            "0".to_string(),
             "-f".to_string(),
             "s16le".to_string(),
             "-ar".to_string(),
             "48000".to_string(),
             "-ac".to_string(),
-            "1".to_string(),
+            "2".to_string(),
         ]);
     } else {
+        args.extend([
+            "-probesize".to_string(),
+            "16384".to_string(),
+            "-analyzeduration".to_string(),
+            "500000".to_string(),
+        ]);
         let fmt = cfg.audio_format.trim().to_ascii_lowercase();
         if fmt == "s16le" {
             args.extend([
@@ -952,12 +1308,29 @@ pub fn build_audio_ffmpeg_args(cfg: &StreamConfig) -> Vec<String> {
         "default".to_string()
     };
 
+    // CRITICAL: In FFmpeg's `pulse` muxer, the positional output URL sets only the stream title,
+    // while `-device <sink>` selects the target sink! Without `-device`, FFmpeg plays phone mic audio
+    // out of the system Default Sink (PC speakers/headphones), causing loud self-echo.
     args.extend([
         "-i".to_string(),
         url,
+        "-ac".to_string(),
+        "2".to_string(),
+        "-ar".to_string(),
+        "48000".to_string(),
+        "-flush_packets".to_string(),
+        "1".to_string(),
         "-f".to_string(),
         "pulse".to_string(),
+        "-name".to_string(),
+        "droidau".to_string(),
+        "-stream_name".to_string(),
+        "Droidau Microphone".to_string(),
+        "-buffer_duration".to_string(),
+        "20".to_string(),
+        "-device".to_string(),
         pulse_target,
+        "droidau_mic_stream".to_string(),
     ]);
     args
 }
@@ -1080,6 +1453,19 @@ mod tests {
         assert_eq!(parse_adb_devices(empty), AdbState::NoDevices);
     }
 
+    fn retry_etxtbsy<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
+        for _ in 0..20 {
+            match op() {
+                Ok(val) => return Ok(val),
+                Err(err) if format!("{err:#}").contains("Text file busy") => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        op()
+    }
+
     #[test]
     fn adb_abstract_and_tcp_forwards_setup_and_cleanup_invoke_expected_commands() -> Result<()> {
         let tmp = std::env::temp_dir().join(format!("droidau-adb-test-{}", std::process::id()));
@@ -1091,7 +1477,9 @@ mod tests {
             &format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n", log.display()),
         )?;
 
-        setup_adb_abstract_forwards(&adb, "SER123", 4747, "01001111", Some((4748, "02002222")))?;
+        retry_etxtbsy(|| {
+            setup_adb_abstract_forwards(&adb, "SER123", 4747, "01001111", Some((4748, "02002222")))
+        })?;
         cleanup_adb_forwards_for_serial(&adb, Some("SER123"), 4747, Some(4748));
 
         let recorded = fs::read_to_string(&log)?;
@@ -1104,32 +1492,157 @@ mod tests {
     }
 
     #[test]
-    fn pactl_virtual_audio_loads_and_unloads_null_sink_modules() -> Result<()> {
+    fn pactl_virtual_audio_loads_native_pipewire_virtual_mic_links_ports_and_restores_defaults() -> Result<()> {
         let tmp = std::env::temp_dir().join(format!("droidau-pactl-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp)?;
         let log = tmp.join("pactl_calls.txt");
+        let pw_first_try = tmp.join("pw_first_try.flag");
+        fs::write(&pw_first_try, "1")?;
+
         let pactl = write_executable(
             &tmp,
             "pactl",
             &format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"list\" ]; then\n  echo \"0\talsa_output.pci\"\n  exit 0\nelif [ \"$1\" = \"load-module\" ] && [ \"$2\" = \"module-null-sink\" ]; then\n  echo \"42\"\n  exit 0\nelif [ \"$1\" = \"load-module\" ] && [ \"$2\" = \"module-virtual-source\" ]; then\n  echo \"43\"\n  exit 0\nelif [ \"$1\" = \"load-module\" ] && [ \"$2\" = \"module-loopback\" ]; then\n  echo \"44\"\n  exit 0\nfi\nexit 0\n",
+                "#!/bin/sh\necho \"pactl $@\" >> '{}'\nif [ \"$1\" = \"list\" ] && [ \"$2\" = \"short\" ] && [ \"$3\" = \"sinks\" ]; then\n  echo \"0\talsa_output.pci\"\n  exit 0\nelif [ \"$1\" = \"list\" ] && [ \"$2\" = \"short\" ] && [ \"$3\" = \"modules\" ]; then\n  echo \"99\tmodule-null-sink\tsink_name=droidau_audio\"\n  exit 0\nelif [ \"$1\" = \"get-default-sink\" ]; then\n  echo \"alsa_output.pci\"\n  exit 0\nelif [ \"$1\" = \"get-default-source\" ]; then\n  echo \"alsa_input.pci\"\n  exit 0\nelif [ \"$1\" = \"load-module\" ] && [ \"$2\" = \"module-null-sink\" ]; then\n  case \"$*\" in\n    *Audio/Source/Virtual*) echo \"43\" ;;\n    *) echo \"42\" ;;\n  esac\n  exit 0\nelif [ \"$1\" = \"load-module\" ] && [ \"$2\" = \"module-remap-source\" ]; then\n  echo \"44\"\n  exit 0\nfi\nexit 0\n",
                 log.display()
             ),
         )?;
+        let pw_link = write_executable(
+            &tmp,
+            "pw-link",
+            &format!(
+                "#!/bin/sh\necho \"pw-link $@\" >> '{}'\nif [ -f '{}' ]; then\n  rm -f '{}'\n  echo 'failed to link ports: No such file or directory' >&2\n  exit 1\nfi\nexit 0\n",
+                log.display(),
+                pw_first_try.display(),
+                pw_first_try.display()
+            ),
+        )?;
 
-        let setup = setup_virtual_audio(&pactl, "droidau_audio")?;
+        let setup = retry_etxtbsy(|| setup_virtual_audio(&pactl, Some(&pw_link), "droidau_audio"))?;
         assert_eq!(setup.sink_name, "droidau_audio");
-        assert_eq!(setup.loaded_modules, vec![42, 43, 44]);
+        assert_eq!(setup.mic_source_name, "droidau_audio_mic");
+        assert_eq!(setup.loaded_modules, vec![42, 43]);
+        assert_eq!(
+            setup.previous_default_source.as_deref(),
+            Some("alsa_input.pci")
+        );
 
-        teardown_virtual_audio(&pactl, &setup.loaded_modules);
+        teardown_virtual_audio(
+            &pactl,
+            &setup.loaded_modules,
+            setup.previous_default_source.as_deref(),
+        );
+        let recorded = fs::read_to_string(&log)?;
+
+        // Stale module 99 unloaded before fresh setup
+        assert!(recorded.contains("pactl unload-module 99"));
+        // Internal bus + native PipeWire Audio/Source/Virtual microphone loaded (NEVER broken module-loopback)
+        assert!(recorded.contains("load-module module-null-sink sink_name=droidau_audio"));
+        assert!(recorded.contains("media.class=Audio/Source/Virtual"));
+        assert!(!recorded.contains("module-loopback"));
+        // Preserves user speakers as default sink, promotes virtual mic as default source, links FL & FR ports
+        assert!(recorded.contains("pactl set-default-sink alsa_output.pci"));
+        assert!(recorded.contains("pw-link droidau_audio:monitor_FL droidau_audio_mic:input_FL"));
+        assert!(recorded.contains("pw-link droidau_audio:monitor_FR droidau_audio_mic:input_FR"));
+        assert!(recorded.contains("pactl set-default-source droidau_audio_mic"));
+        // Teardown restores previous default mic and unloads in reverse order
+        assert!(recorded.contains("pactl set-default-source alsa_input.pci"));
+        assert!(recorded.contains("pactl unload-module 43"));
+        assert!(recorded.contains("pactl unload-module 42"));
+
+        // Fallback check when `pw-link` is absent (legacy PulseAudio): uses `module-remap-source`
+        let fallback = retry_etxtbsy(|| setup_virtual_audio(&pactl, None, "droidau_audio"))?;
+        assert_eq!(fallback.loaded_modules, vec![42, 44]);
+        teardown_virtual_audio(&pactl, &fallback.loaded_modules, None);
+
+        fs::remove_dir_all(&tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_wifi_adb_serial_disconnects_offline_and_retries_connect_after_tcpip_bootstrap() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("droidau-wifi-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp)?;
+        let log = tmp.join("adb_wifi.txt");
+        let tcpip_ready = tmp.join("tcpip_ready.flag");
+        let first_connect_fail = tmp.join("first_connect_fail.flag");
+        fs::write(&first_connect_fail, "1")?;
+        let online_flag = tmp.join("wifi_online.flag");
+
+        let adb = write_executable(
+            &tmp,
+            "adb",
+            &format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\n27dc5f56\\tdevice\\n'\n  if [ -f '{}' ]; then\n    printf '192.168.1.191:5555\\tdevice\\n'\n  else\n    printf '192.168.1.191:5555\\toffline\\n'\n  fi\n  exit 0\nfi\nif [ \"$3\" = \"shell\" ] && [ \"$4\" = \"ip -4 addr show wlan0\" ]; then\n  printf '    inet 192.168.1.191/24 brd 192.168.1.255 scope global wlan0\\n'\n  exit 0\nfi\nif [ \"$3\" = \"tcpip\" ]; then\n  touch '{}'\n  exit 0\nfi\nif [ \"$1\" = \"connect\" ]; then\n  if [ \"$2\" != \"192.168.1.191:5555\" ]; then\n    echo 'failed to connect: No route to host'\n    exit 1\n  fi\n  if [ -f '{}' ] && [ ! -f '{}' ]; then\n    touch '{}'\n    echo 'connected to 192.168.1.191:5555'\n    exit 0\n  fi\n  rm -f '{}'\n  echo 'failed to connect: Connection refused'\n  exit 1\nfi\nif [ \"$3\" = \"get-state\" ]; then\n  if [ -f '{}' ]; then echo 'device'; exit 0; fi\n  echo 'offline'\n  exit 1\nfi\nexit 0\n",
+                log.display(),
+                online_flag.display(),
+                tcpip_ready.display(),
+                tcpip_ready.display(),
+                first_connect_fail.display(),
+                online_flag.display(),
+                first_connect_fail.display(),
+                online_flag.display()
+            ),
+        )?;
+
+        let serial = retry_etxtbsy(|| {
+            ensure_wifi_adb_serial_with_timings(
+                &adb,
+                "192.168.1.150", // Stale DHCP lease must automatically fall back to live wlan0 192.168.1.191
+                None,
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+                4,
+            )
+        })?;
+        assert_eq!(serial, "192.168.1.191:5555");
+
         let recorded = fs::read_to_string(&log)?;
         fs::remove_dir_all(&tmp)?;
-        assert!(recorded.contains("load-module module-null-sink sink_name=droidau_audio"));
-        assert!(recorded.contains("load-module module-virtual-source"));
-        assert!(recorded.contains("load-module module-loopback"));
-        assert!(recorded.contains("unload-module 44"));
-        assert!(recorded.contains("unload-module 43"));
-        assert!(recorded.contains("unload-module 42"));
+        assert!(recorded.contains("disconnect 192.168.1.191:5555"));
+        assert!(recorded.contains("-s 27dc5f56 tcpip 5555"));
+        let connect_count = recorded
+            .lines()
+            .filter(|l| *l == "connect 192.168.1.191:5555")
+            .count();
+        assert!(
+            connect_count >= 2,
+            "must retry adb connect when first attempt hits adbd restart refusal (got {connect_count})"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn android_mic_server_uses_voice_communication_aec_source() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("droidau-mic-src-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp)?;
+        let adb_log = tmp.join("adb_mic.txt");
+        let log_file = tmp.join("droidau.log");
+        let adb = write_executable(
+            &tmp,
+            "adb",
+            &format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n", adb_log.display()),
+        )?;
+
+        let mut child = loop {
+            match spawn_android_mic_server(&adb, "27dc5f56", "5.1", "02001234", &log_file) {
+                Ok(c) => break c,
+                Err(e) if format!("{e:#}").contains("Text file busy") => {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let _ = child.wait();
+        let recorded = fs::read_to_string(&adb_log)?;
+        fs::remove_dir_all(&tmp)?;
+        assert!(
+            recorded.contains("audio_source=mic-voice-communication"),
+            "Android mic capture must enable hardware VOICE_COMMUNICATION AEC/NS/AGC"
+        );
         Ok(())
     }
 
@@ -1153,16 +1666,40 @@ mod tests {
         assert_eq!(v_args.last().map(String::as_str), Some("/dev/video10"));
 
         let a_args = build_audio_ffmpeg_args(&cfg);
-        assert!(a_args.windows(2).any(|w| w == ["-fflags", "nobuffer"]));
-        assert!(a_args.windows(2).any(|w| w == ["-flags", "low_delay"]));
-        assert!(a_args.windows(2).any(|w| w == ["-ar", "48000"]));
-        assert!(a_args.windows(2).any(|w| w == ["-ac", "1"]));
-        assert!(a_args.windows(2).any(|w| w == ["-f", "pulse"]));
+        let input_idx = a_args
+            .iter()
+            .position(|a| a == "-i")
+            .expect("audio args must include -i");
+        let before_input = &a_args[..input_idx];
+        let after_input = &a_args[input_idx..];
+
+        assert!(before_input.windows(2).any(|w| w == ["-fflags", "nobuffer"]));
+        assert!(before_input.windows(2).any(|w| w == ["-flags", "low_delay"]));
+        assert!(
+            before_input.windows(2).any(|w| w == ["-ar", "48000"]),
+            "raw Android s16le input must declare 48000 Hz before -i"
+        );
+        assert!(
+            before_input.windows(2).any(|w| w == ["-ac", "2"]),
+            "raw Android s16le input must declare 2 channels before -i so playback is not slowed 0.5x"
+        );
+        assert!(after_input.windows(2).any(|w| w == ["-f", "pulse"]));
+        assert!(
+            after_input
+                .windows(2)
+                .any(|w| w == ["-device", "droidau_audio"]),
+            "pulse muxer must target -device droidau_audio explicitly so phone mic never plays out of PC speakers"
+        );
+        assert!(
+            after_input
+                .windows(2)
+                .any(|w| w == ["-buffer_duration", "20"]),
+            "pulse muxer must set low-latency 20ms buffer_duration for live voice calls"
+        );
         assert!(
             !a_args.iter().any(|a| a.contains("?timeout=5000000")),
             "audio TCP URL must not carry aggressive 5s rw_timeout"
         );
-        assert_eq!(a_args.last().map(String::as_str), Some("droidau_audio"));
 
         let tmp = std::env::temp_dir().join(format!("droidau-ffmpeg-test-{}", std::process::id()));
         fs::create_dir_all(&tmp)?;

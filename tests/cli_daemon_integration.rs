@@ -27,13 +27,14 @@ fn cli_daemon_lifecycle_usb_and_wifi_scrcpy_bridge_and_orphan_detection() {
     let mock_scrcpy_jar = base.join("mock-scrcpy-server");
     fs::write(&mock_scrcpy_jar, "mockjar").expect("create mock jar");
     let adb_calls = base.join("adb_calls.log");
+    let audio_calls = base.join("audio_calls.log");
     let wifi_flag = base.join("wifi_connected.flag");
 
     write_mock_script(
         &mock_bin,
         "adb",
         &format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\n27dc5f56\\tdevice\\n'\n  if [ -f '{}' ]; then\n    printf '192.168.1.191:5555\\tdevice\\n'\n  fi\n  exit 0\nfi\nif [ \"$1\" = \"connect\" ]; then\n  touch '{}'\n  echo 'connected to 192.168.1.191:5555'\n  exit 0\nfi\nif [ \"$3\" = \"get-state\" ]; then\n  echo 'device'\n  exit 0\nfi\nif [ \"$3\" = \"shell\" ]; then\n  case \"$4\" in\n    *grep\\ -q*)\n      exit 0\n      ;;\n    *0.0*)\n      echo 'Server version (5.1) does not match'\n      exit 1\n      ;;\n    *app_process*)\n      trap 'exit 0' TERM INT\n      while :; do sleep 0.1; done\n      ;;\n  esac\nfi\nexit 0\n",
+            "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\n27dc5f56\\tdevice\\n'\n  if [ -f '{}' ]; then\n    printf '192.168.1.191:5555\\tdevice\\n'\n  fi\n  exit 0\nfi\nif [ \"$1\" = \"connect\" ]; then\n  touch '{}'\n  echo 'connected to 192.168.1.191:5555'\n  exit 0\nfi\nif [ \"$3\" = \"get-state\" ]; then\n  echo 'device'\n  exit 0\nfi\nif [ \"$3\" = \"shell\" ]; then\n  case \"$4\" in\n    *\\[\\ -s*)\n      exit 0\n      ;;\n    *for\\ pid\\ in*)\n      exit 0\n      ;;\n    *grep\\ -q*)\n      exit 0\n      ;;\n    *0.0*)\n      echo 'Server version (5.1) does not match'\n      exit 1\n      ;;\n    *app_process*)\n      trap 'exit 0' TERM INT\n      while :; do sleep 0.1; done\n      ;;\n  esac\nfi\nexit 0\n",
             adb_calls.display(),
             wifi_flag.display(),
             wifi_flag.display()
@@ -42,12 +43,26 @@ fn cli_daemon_lifecycle_usb_and_wifi_scrcpy_bridge_and_orphan_detection() {
     write_mock_script(
         &mock_bin,
         "pactl",
-        "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then echo \"0\talsa_out\"; elif [ \"$1\" = \"load-module\" ]; then echo \"88\"; fi\nexit 0\n",
+        &format!(
+            "#!/bin/sh\necho \"pactl $@\" >> '{}'\nif [ \"$1\" = \"list\" ]; then echo \"0\talsa_out\"; elif [ \"$1\" = \"get-default-sink\" ]; then echo \"alsa_out\"; elif [ \"$1\" = \"get-default-source\" ]; then echo \"alsa_in\"; elif [ \"$1\" = \"load-module\" ]; then echo \"88\"; fi\nexit 0\n",
+            audio_calls.display()
+        ),
+    );
+    write_mock_script(
+        &mock_bin,
+        "pw-link",
+        &format!(
+            "#!/bin/sh\necho \"pw-link $@\" >> '{}'\nexit 0\n",
+            audio_calls.display()
+        ),
     );
     write_mock_script(
         &mock_bin,
         "ffmpeg",
-        "#!/bin/sh\necho \"mock-ffmpeg-started $*\" >&2\ntrap 'exit 0' TERM INT\nwhile :; do sleep 0.1; done\n",
+        &format!(
+            "#!/bin/sh\necho \"ffmpeg $@\" >> '{}'\necho \"mock-ffmpeg-started $*\" >&2\ntrap 'exit 0' TERM INT\nwhile :; do sleep 0.1; done\n",
+            audio_calls.display()
+        ),
     );
 
     let path_env = format!(
@@ -176,8 +191,15 @@ fn cli_daemon_lifecycle_usb_and_wifi_scrcpy_bridge_and_orphan_detection() {
     assert!(adb_recorded.contains("-s 27dc5f56 tcpip 5555"));
     assert!(adb_recorded.contains("connect 192.168.1.191:5555"));
     assert!(adb_recorded.contains("-s 192.168.1.191:5555 push"));
+    assert!(adb_recorded.contains("audio_source=mic-voice-communication"));
     assert!(adb_recorded.contains("localabstract:scrcpy_"));
     assert!(adb_recorded.contains("forward --remove tcp:4747"));
+
+    let audio_recorded = fs::read_to_string(&audio_calls).expect("read audio calls");
+    assert!(audio_recorded.contains("media.class=Audio/Source/Virtual"));
+    assert!(audio_recorded.contains("pw-link droidau_audio:monitor_FL droidau_audio_mic:input_FL"));
+    assert!(audio_recorded.contains("-device droidau_audio"));
+    assert!(audio_recorded.contains("pactl set-default-source alsa_in"));
 
     // 4. Orphan PID detection
     fs::write(&pid_path, "88888888\n").expect("write orphan pid");

@@ -1,12 +1,12 @@
 # Maintainer: Armando <armando@localhost>
 pkgname=droidau
-pkgver=0.2.1
+pkgver=0.2.2
 pkgrel=1
 pkgdesc="Herramienta CLI y TUI en Rust para retransmitir cámara (v4l2loopback) y micrófono (PipeWire/PulseAudio) desde Android vía USB o Wi-Fi sin APK"
 arch=('x86_64' 'aarch64')
 url="https://github.com/tomasherrera-code/droidau"
 license=('MIT')
-depends=('ffmpeg' 'android-tools' 'scrcpy' 'v4l2loopback-dkms' 'pipewire-pulse' 'libpulse')
+depends=('ffmpeg' 'android-tools' 'scrcpy' 'v4l2loopback-dkms' 'pipewire' 'pipewire-pulse' 'libpulse')
 makedepends=('rust' 'cargo')
 install=droidau.install
 source=('droidau.service' 'droidau-modules.conf' 'droidau-modprobe.conf')

@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{
     ToolPaths, allow_regular_file_video_dev, append_log_line, build_audio_ffmpeg_args,
-    build_video_ffmpeg_args, cleanup_adb_forwards_for_serial, detect_scrcpy_server_version,
-    ensure_wifi_adb_serial, generate_scid_pair, poke_local_tcp_port, probe_adb_state,
+    build_video_ffmpeg_args, cleanup_adb_forwards_for_serial, cleanup_remote_android_agents,
+    detect_scrcpy_server_version, ensure_remote_server_jar, ensure_wifi_adb_serial,
+    generate_scid_pair, is_serial_responsive, poke_local_tcp_port, probe_adb_state,
     probe_v4l2_device, push_scrcpy_server, read_log_tail, setup_adb_abstract_forwards,
     setup_adb_forwards, setup_virtual_audio, spawn_android_camera_server, spawn_android_mic_server,
     spawn_logged_ffmpeg, teardown_virtual_audio, validate_v4l2_ready,
@@ -61,6 +62,10 @@ pub struct DaemonState {
     pub audio_ffmpeg_pid: Option<u32>,
     pub adb_serial: Option<String>,
     pub audio_sink_name: Option<String>,
+    #[serde(default)]
+    pub audio_mic_source: Option<String>,
+    #[serde(default)]
+    pub previous_default_source: Option<String>,
     pub loaded_pactl_modules: Vec<u32>,
 }
 
@@ -156,6 +161,8 @@ pub fn inspect_daemon_status(paths: &RuntimePaths) -> DaemonStatus {
             audio_ffmpeg_pid: None,
             adb_serial: None,
             audio_sink_name: None,
+            audio_mic_source: None,
+            previous_default_source: None,
             loaded_pactl_modules: Vec::new(),
         });
         let video_alive = state.video_ffmpeg_pid.is_some_and(is_pid_alive_in_proc);
@@ -389,6 +396,7 @@ struct SupervisorGuard {
     adb_serial: Option<String>,
     adb_forwarded: bool,
     loaded_pactl_modules: Vec<u32>,
+    previous_default_source: Option<String>,
     video_server_child: Option<Child>,
     audio_server_child: Option<Child>,
     video_child: Option<Child>,
@@ -408,6 +416,12 @@ impl SupervisorGuard {
         }
         if let Some(mut asrv) = self.audio_server_child.take() {
             terminate_child(&mut asrv, &self.paths.log_file, "android-mic-agent");
+        }
+        if !self.cfg.external_tcp
+            && let (Some(adb_bin), Some(serial)) =
+                (self.tools.adb.as_deref(), self.adb_serial.as_deref())
+        {
+            cleanup_remote_android_agents(adb_bin, serial);
         }
     }
 }
@@ -437,8 +451,12 @@ impl Drop for SupervisorGuard {
         if !self.loaded_pactl_modules.is_empty()
             && let Some(pactl_bin) = self.tools.pactl.as_deref()
         {
-            teardown_virtual_audio(pactl_bin, &self.loaded_pactl_modules);
-            append_log_line(&self.paths.log_file, "INFO", "Sink de audio virtual liberado");
+            teardown_virtual_audio(
+                pactl_bin,
+                &self.loaded_pactl_modules,
+                self.previous_default_source.as_deref(),
+            );
+            append_log_line(&self.paths.log_file, "INFO", "Micrófono y bus de audio virtual liberados");
         }
 
         let owns_pid_file = fs::read_to_string(&self.paths.pid_file)
@@ -494,10 +512,29 @@ fn launch_pipeline_iteration(
 
         if !guard.cfg.external_tcp {
             let adb_bin = guard.tools.require_adb()?.to_path_buf();
-            let serial = guard
-                .adb_serial
-                .clone()
-                .context("No hay número de serie ADB disponible")?;
+            let server_jar = guard.tools.require_scrcpy_server()?.to_path_buf();
+            let mut serial = match guard.adb_serial.clone() {
+                Some(s) => s,
+                None if guard.cfg.mode == TransportMode::Wifi => {
+                    ensure_wifi_adb_serial(&adb_bin, &guard.cfg.host, Some(&guard.paths.log_file))?
+                }
+                None => probe_adb_state(&guard.tools).usb_serial()?.to_string(),
+            };
+
+            if !is_serial_responsive(&adb_bin, &serial) {
+                serial = match guard.cfg.mode {
+                    TransportMode::Wifi => ensure_wifi_adb_serial(
+                        &adb_bin,
+                        &guard.cfg.host,
+                        Some(&guard.paths.log_file),
+                    )?,
+                    TransportMode::Usb => probe_adb_state(&guard.tools).usb_serial()?.to_string(),
+                };
+            }
+            guard.adb_serial = Some(serial.clone());
+            ensure_remote_server_jar(&adb_bin, &serial, &server_jar)?;
+            cleanup_remote_android_agents(&adb_bin, &serial);
+
             let ver = server_version.unwrap_or("5.1");
             let (v_scid, a_scid) = generate_scid_pair();
             let audio_pair = guard
@@ -607,6 +644,7 @@ fn run_supervisor_with_flag(
         adb_serial: adb_serial.clone(),
         adb_forwarded: false,
         loaded_pactl_modules: Vec::new(),
+        previous_default_source: None,
         video_server_child: None,
         audio_server_child: None,
         video_child: None,
@@ -637,12 +675,16 @@ fn run_supervisor_with_flag(
     };
 
     let mut active_sink = None;
+    let mut active_mic_source = None;
     if cfg.audio_enabled {
         if cfg.virtual_audio {
             let pactl_bin = tools.require_pactl()?;
-            let setup = setup_virtual_audio(pactl_bin, &cfg.audio_sink_name)?;
+            let setup =
+                setup_virtual_audio(pactl_bin, tools.pw_link.as_deref(), &cfg.audio_sink_name)?;
             guard.loaded_pactl_modules = setup.loaded_modules;
+            guard.previous_default_source = setup.previous_default_source;
             active_sink = Some(setup.sink_name);
+            active_mic_source = Some(setup.mic_source_name);
         } else {
             active_sink = Some("default".to_string());
         }
@@ -675,8 +717,10 @@ fn run_supervisor_with_flag(
         camera_size: cfg.camera_size.clone(),
         video_ffmpeg_pid: guard.video_child.as_ref().map(Child::id),
         audio_ffmpeg_pid: guard.audio_child.as_ref().map(Child::id),
-        adb_serial,
+        adb_serial: guard.adb_serial.clone(),
         audio_sink_name: active_sink,
+        audio_mic_source: active_mic_source,
+        previous_default_source: guard.previous_default_source.clone(),
         loaded_pactl_modules: guard.loaded_pactl_modules.clone(),
     };
     write_state_file(&paths.state_file, &state)?;
@@ -760,6 +804,7 @@ fn run_supervisor_with_flag(
                     &format!("Reintento de reconexión falló: {err}; nuevo intento en breve"),
                 );
             } else {
+                state.adb_serial = guard.adb_serial.clone();
                 state.video_ffmpeg_pid = guard.video_child.as_ref().map(Child::id);
                 state.audio_ffmpeg_pid = guard.audio_child.as_ref().map(Child::id);
                 let _ = write_state_file(&paths.state_file, &state);
@@ -805,7 +850,11 @@ fn fallback_cleanup_from_saved_state(paths: &RuntimePaths, tools: &ToolPaths) {
         if !st.loaded_pactl_modules.is_empty()
             && let Some(pactl_bin) = tools.pactl.as_deref()
         {
-            teardown_virtual_audio(pactl_bin, &st.loaded_pactl_modules);
+            teardown_virtual_audio(
+                pactl_bin,
+                &st.loaded_pactl_modules,
+                st.previous_default_source.as_deref(),
+            );
         }
     }
     let _ = fs::remove_file(&paths.pid_file);
@@ -909,8 +958,12 @@ pub fn format_cli_status_report(paths: &RuntimePaths, tools: &ToolPaths) -> Stri
                 match (state.audio_port, state.audio_ffmpeg_pid, audio_alive) {
                     (None, _, _) => "Desactivado".to_string(),
                     (Some(_), Some(ap), true) => format!(
-                        "Activo (PID {ap} -> {})",
-                        state.audio_sink_name.as_deref().unwrap_or("default")
+                        "Activo (PID {ap} -> mic: {})",
+                        state
+                            .audio_mic_source
+                            .as_deref()
+                            .or(state.audio_sink_name.as_deref())
+                            .unwrap_or("default")
                     ),
                     (Some(_), _, _) => "Reconectando / en espera".to_string(),
                 }
@@ -1053,7 +1106,7 @@ mod tests {
             &bin_dir,
             "adb",
             &format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\nMOCKSERIAL\\tdevice\\n'\n  exit 0\nfi\nif [ \"$3\" = \"shell\" ]; then\n  case \"$4\" in\n    *grep\\ -q*)\n      exit 0\n      ;;\n    *0.0*)\n      echo 'Server version (5.1) does not match'\n      exit 1\n      ;;\n    *app_process*)\n      trap 'exit 0' TERM INT\n      while :; do sleep 0.1; done\n      ;;\n  esac\nfi\nexit 0\n",
+                "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\nMOCKSERIAL\\tdevice\\n'\n  exit 0\nfi\nif [ \"$3\" = \"get-state\" ]; then\n  echo 'device'\n  exit 0\nfi\nif [ \"$3\" = \"shell\" ]; then\n  case \"$4\" in\n    *\\[\\ -s*)\n      exit 0\n      ;;\n    *for\\ pid\\ in*)\n      exit 0\n      ;;\n    *grep\\ -q*)\n      exit 0\n      ;;\n    *0.0*)\n      echo 'Server version (5.1) does not match'\n      exit 1\n      ;;\n    *app_process*)\n      trap 'exit 0' TERM INT\n      while :; do sleep 0.1; done\n      ;;\n  esac\nfi\nexit 0\n",
                 adb_log.display()
             ),
         )?;
@@ -1072,6 +1125,7 @@ mod tests {
             adb: Some(adb),
             ffmpeg: Some(ffmpeg),
             pactl: Some(pactl),
+            pw_link: None,
             scrcpy_bin: None,
             scrcpy_server: Some(mock_server_jar),
         };
@@ -1156,7 +1210,7 @@ mod tests {
             &bin_dir,
             "adb",
             &format!(
-                "#!/bin/sh\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\nMOCKSERIAL\\tdevice\\n'\n  exit 0\nfi\nif [ \"$3\" = \"forward\" ] && [ \"$4\" != \"--remove\" ]; then\n  if [ -f '{}' ]; then\n    rm -f '{}'\n    touch '{}'\n  else\n    rm -f '{}'\n  fi\n  exit 0\nfi\nif [ \"$3\" = \"shell\" ]; then\n  case \"$4\" in\n    *grep\\ -q*)\n      if [ -f '{}' ]; then\n        exit 1\n      fi\n      exit 0\n      ;;\n    *0.0*)\n      echo 'Server version (5.1) does not match'\n      exit 1\n      ;;\n    *app_process*)\n      trap 'exit 0' TERM INT\n      while :; do sleep 0.1; done\n      ;;\n  esac\nfi\nexit 0\n",
+                "#!/bin/sh\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\nMOCKSERIAL\\tdevice\\n'\n  exit 0\nfi\nif [ \"$3\" = \"get-state\" ]; then\n  echo 'device'\n  exit 0\nfi\nif [ \"$3\" = \"forward\" ] && [ \"$4\" != \"--remove\" ]; then\n  if [ -f '{}' ]; then\n    rm -f '{}'\n    touch '{}'\n  else\n    rm -f '{}'\n  fi\n  exit 0\nfi\nif [ \"$3\" = \"shell\" ]; then\n  case \"$4\" in\n    *\\[\\ -s*)\n      exit 0\n      ;;\n    *for\\ pid\\ in*)\n      exit 0\n      ;;\n    *grep\\ -q*)\n      if [ -f '{}' ]; then\n        exit 1\n      fi\n      exit 0\n      ;;\n    *0.0*)\n      echo 'Server version (5.1) does not match'\n      exit 1\n      ;;\n    *app_process*)\n      trap 'exit 0' TERM INT\n      while :; do sleep 0.1; done\n      ;;\n  esac\nfi\nexit 0\n",
                 arm_fail.display(),
                 arm_fail.display(),
                 active_fail.display(),
@@ -1184,6 +1238,7 @@ mod tests {
             adb: Some(adb),
             ffmpeg: Some(ffmpeg),
             pactl: Some(pactl),
+            pw_link: None,
             scrcpy_bin: None,
             scrcpy_server: Some(mock_server_jar),
         };

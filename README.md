@@ -5,8 +5,8 @@
 `droidau` convierte cualquier teléfono Android (Android 12+) en una **webcam HD (`v4l2loopback`) y micrófono virtual aislado (`PipeWire / PulseAudio`)** en **Arch Linux**, tanto por **cable USB** como por **Wi-Fi**, **sin instalar ninguna aplicación ni APK en el teléfono**:
 
 - 📷 **Cámara virtual `/dev/video10` (`Droidau Camera`):** captura `Camera2` codificada por hardware (`H.264`) desde la lente **trasera o frontal** del teléfono y la inyecta en `v4l2loopback` lista para OBS, Google Meet, Zoom, Discord o navegadores.
-- 🎙️ **Micrófono virtual aislado (`droidau_audio`):** captura el micrófono del teléfono en PCM `48000 Hz` estéreo y crea un *null-sink* + micrófono virtual dedicado en PipeWire/PulseAudio (`pactl`) sin mezclar con el sonido `default` de tu PC.
-- 📡 **USB y Wi-Fi automático:** detecta sola la IP Wi-Fi del teléfono y activa `adb tcpip 5555` + `adb connect` automáticamente para que puedas desenchufar el cable USB.
+- 🎙️ **Micrófono virtual nativo sin eco (`Droidau_Microphone` / `droidau_audio_mic`):** captura el micrófono del teléfono con DSP de voz (`mic-voice-communication`: cancelación de eco acústico AEC, supresión de ruido y control automático de ganancia en Android), enruta el audio exclusivamente hacia un nodo `Audio/Source/Virtual` real en PipeWire (`pw-link` + `-device droidau_audio`, **cero retorno a tus parlantes/auriculares**) y lo promueve automáticamente para **WhatsApp (Web/Desktop), llamadas de Discord**, OBS, Zoom y navegadores.
+- 📡 **USB y Wi-Fi automático resiliente:** detecta sola la IP Wi-Fi del teléfono, limpia sesiones `offline`, activa `adb tcpip 5555` + `adb connect` con reintentos automáticos y reconecta sola si el Wi-Fi fluctúa.
 - 🖥️ **TUI moderna + Modo Daemon real:** interfaz en `ratatui` + `crossterm` donde podés iniciar con `s`, alternar cámara trasera/frontal con `c` y mandar el stream a **segundo plano con `d` sin cortar un solo cuadro al salir**.
 - 📦 **Empaquetado 100% nativo para Arch Linux (`PKGBUILD`):** instala binario, servicio `systemd --user` y carga automática de `v4l2loopback` al arrancar; se desinstala limpio con `sudo pacman -Rns droidau`.
 
@@ -114,11 +114,14 @@ droidau stop
 
 ---
 
-### 🎬 Paso final: Seleccionar cámara y micrófono en tus apps
+### 🎬 Paso final: Usar el micrófono y cámara en WhatsApp, Discord y tus apps
 
-- 🎥 **En OBS Studio / Zoom / Google Meet / Discord:**
+- 💬 **En WhatsApp Web (Firefox / Zen / Chrome / Brave) o WhatsApp Desktop:**
+  - Al iniciar `droidau`, el micrófono virtual **`Droidau_Microphone`** (`droidau_audio_mic`, clase nativa `Audio/Source/Virtual` en PipeWire) queda seleccionado automáticamente como **micrófono predeterminado del sistema** (y al ejecutar `droidau stop` se restaura tu micrófono anterior).
+  - Solo tocá el ícono de micrófono en WhatsApp para grabar y enviar notas de voz hablando al celular (**sin escuchar tu propio eco en la PC**).
+- 🎧 **En llamadas de Discord / Zoom / Google Meet / OBS Studio:**
+  - **Dispositivo de entrada (Micrófono):** elegí **`Default`** o **`Droidau_Microphone`** (`droidau_audio_mic`).
   - **Cámara:** elegí **`Droidau Camera`** (`/dev/video10`).
-  - **Micrófono:** elegí **`Droidau_Microphone`** (`droidau_audio_mic` o *Monitor of Droidau_Audio*).
 - 🧪 **Probar vista previa rápida desde terminal:**
   ```bash
   ffplay -fflags nobuffer -flags low_delay /dev/video10
@@ -142,12 +145,15 @@ droidau stop
 
 ---
 
-## 🛠️ Qué se corrigió en `v0.2.0` / `v0.2.1`
+## 🛠️ Qué se corrigió en `v0.2.0` → `v0.2.2`
 
-1. **Agente integrado Camera2 + Micrófono sin APK (`scrcpy-server`):** en `v0.1.0` `adb forward` redirigía a `tcp:4747`/`4748` esperando una app externa en el móvil; sin emisor activo, el socket cerraba con `0 bytes` (`EOF`) causando `Output file does not contain any stream (exit status: 234)` en video y `Output file is empty` en audio. Ahora `droidau` despliega automáticamente `scrcpy-server` (`raw_stream=true`) vía ADB y sincroniza la apertura del socket abstracto en `/proc/net/unix` (con margen de hasta `15s` para el arranque dual de ART en SoCs intermedios) antes de lanzar `ffmpeg`.
-2. **Eliminación de cortes por `Connection timed out` (5s) y bucle de reconexión resiliente (`v0.2.1`):** se eliminó `?timeout=5000000` de las URLs TCP de `ffmpeg` para evitar cortes espurios durante micro-pausas del sensor de cámara, y se corrigió la máquina de estados del supervisor para limpiar agentes a medio iniciar y seguir reintentando si un ciclo de reconexión falla temporalmente.
-3. **Sondeo H.264 de baja latencia y timestamps en FFmpeg 8:** se configuró `video_codec_options=i-frame-interval=1` en el codificador hardware de Android junto con `-probesize 1048576 -analyzeduration 3000000 -use_wallclock_as_timestamps 1` y `-vf format=yuv420p`, evitando que `-fflags nobuffer` dejara el stream sin dimensiones (`unspecified size`) o sin `PTS` monotónicos hacia `v4l2loopback`.
-4. **Audio nativo Android `48000 Hz` estéreo y ADB Wi-Fi automático:** alineado el pipeline PCM `s16le` con `AudioRecord` (`48 kHz`, `2` canales) hacia el sink virtual `droidau_audio`, auto-detección de IP `wlan0`, activación automática de `adb tcpip 5555` + `adb connect`, e instalación de `/usr/lib/modules-load.d/droidau.conf` y `/usr/lib/modprobe.d/droidau.conf` en el paquete de Arch Linux.
+1. **Eliminación total del auto-eco y micrófono virtual nativo para WhatsApp y Discord (`v0.2.2`):**
+   - En el muxer `pulse` de FFmpeg, el argumento posicional solo define el título del stream mientras que `-device <sink>` elige el dispositivo; sin `-device droidau_audio`, FFmpeg reproducía el micrófono por los parlantes/auriculares `default` (`alsa_output`), generando eco de tu propia voz al hablar. Ahora se pasa explícitamente `-device droidau_audio -buffer_duration 20`.
+   - Se revirtió la regresión de downmix `-ac 1` en el demuxer de entrada (`s16le` debe declararse `-ar 48000 -ac 2` antes de `-i` para coincidir con los `192,000 B/s` reales de Android sin ralentizar la voz a `0.5x`) y se eliminó el `module-loopback` inválido que apuntaba `sink=` hacia una fuente.
+   - En PipeWire se crea un micrófono `media.class=Audio/Source/Virtual` real (`droidau_audio_mic`, registrado bajo `Sources:` en WirePlumber en vez de `Filters:`) enlazado vía `pw-link` desde el bus aislado `droidau_audio`, activando además `audio_source=mic-voice-communication` en Android (AEC + supresión de ruido + AGC por hardware).
+2. **Endurecimiento del modo Wi-Fi y rotación de IP DHCP (`v0.2.2`):** auto-detección y fallback automático hacia la IP actual de `wlan0` cuando el router rota la IP por DHCP (actualizando `config.toml` sin intervención manual), limpieza automática de sesiones TCP `offline` en ADB, reintentos activos de `adb connect <IP>:5555` tras `adb tcpip 5555`, auto-resolución de IP al iniciar por CLI con `droidau start --mode wifi --daemon` sin `--host`, auto-curación de ADB inalámbrico en el supervisor ante micro-cortes Wi-Fi y limpieza instantánea (`<10 ms` vía `pidof app_process`) de procesos `droidau-server.jar` huérfanos en Android.
+3. **Agente integrado Camera2 + Micrófono sin APK (`scrcpy-server`, `v0.2.0`):** despliegue automático de `scrcpy-server` (`raw_stream=true`) vía ADB y sincronización del socket abstracto en `/proc/net/unix` (hasta `15s`) antes de lanzar `ffmpeg`.
+4. **Eliminación de cortes por `Connection timed out` (5s) y sondeo H.264 de baja latencia (`v0.2.1`):** URLs TCP sin `rw_timeout` agresivo, `video_codec_options=i-frame-interval=1`, `-probesize 1048576 -analyzeduration 3000000 -use_wallclock_as_timestamps 1` y persistencia de `/dev/video10` en Arch Linux (`modules-load.d` + `modprobe.d`).
 
 ---
 
